@@ -1,0 +1,8 @@
+{
+  "name": "Matrimonial \u0026 Astrology",
+  "description": "A premium platform seamlessly blending sophisticated matchmaking services with expert astrological guidance and personalized cosmic insights.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
