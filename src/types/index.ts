@@ -152,12 +152,10 @@ export type AccountSubTab =
 export type AstroAccountSubTab = 
   | 'profile'
   | 'consultations'
-  | 'packages'
   | 'orders'
   | 'wallet'
   | 'addresses'
-  | 'birth_chart'
-  | 'preferences';
+  | 'birth_chart';
 
 export type VerificationStatus = 'draft' | 'pending_review' | 'demo_verified' | 'failed';
 
@@ -494,6 +492,7 @@ export interface AstrologerUser {
   experienceYears: number;
   bio: string;
   chatRatePerMinute: number;
+  audioRatePerMinute?: number;
   videoRatePerMinute: number;
   isOnline: boolean;
   availableSlots: string[];
@@ -506,6 +505,7 @@ export interface AstrologerUser {
   approvedDate?: string;
   idProofType?: string;
   qualificationProof?: string;
+  institutionName?: string;
   accountNumber?: string;
   ifscCode?: string;
   bankName?: string;
@@ -597,7 +597,43 @@ export interface CustomerUser {
   fullName: string;
   email: string;
   phone: string;
+  mobile?: string;
+  mobileVerified?: boolean;
+  emailVerified?: boolean;
+  profileCompleted?: boolean;
+  profileCompletionPercent?: number;
+  accountStatus?: 'ACTIVE' | 'INACTIVE';
+  registrationSource?: string;
+  createdAt?: string;
+  lastLoginAt?: string | null;
   avatarUrl: string;
+  profilePhotoUrl?: string | null;
+  gender?: 'Male' | 'Female' | 'Other' | null;
+  dateOfBirth?: string | null;
+  timeOfBirth?: string | null;
+  placeOfBirth?: string | null;
+  birthCountry?: string | null;
+  birthState?: string | null;
+  birthCity?: string | null;
+  state?: string | null;
+  currentLocation?: string | null;
+  maritalStatus?: string | null;
+  birthCoordinates?: {
+    status: 'CALCULATED' | 'PENDING';
+    latitude: number | null;
+    longitude: number | null;
+    timezone: string | null;
+    timezoneOffset: number | null;
+    moonSignRashi: string | null;
+    moonSignSanskrit: string | null;
+    moonSignEnglish: string | null;
+    nakshatra: string | null;
+    nakshatraPada: number | null;
+    ascendantLagna: string | null;
+    ayanamshaSystem: string | null;
+    ayanamshaValueDeg: number | null;
+    calculatedAt: string | null;
+  };
   city: string;
   country: string;
   role: UserRole;

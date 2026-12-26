@@ -36,9 +36,9 @@ import {
 import { apiRouter } from '../../server/routes/api';
 
 describe('MongoDB Atlas Migration — Schemas, Security & Fail-Closed API', () => {
-  describe('1. Mongoose Model & Collection Registry (24 Collections)', () => {
-    it('registers all 24 persistent collections with expected Atlas collection names', () => {
-      expect(ALL_MODELS).toHaveLength(24);
+  describe('1. Mongoose Model & Collection Registry (37 Collections)', () => {
+    it('registers all 37 persistent collections with expected Atlas collection names', () => {
+      expect(ALL_MODELS).toHaveLength(37);
       const collectionNames = ALL_MODELS.map(m => m.collection.name);
       expect(collectionNames).toEqual([
         'admin_users',
@@ -46,6 +46,7 @@ describe('MongoDB Atlas Migration — Schemas, Security & Fail-Closed API', () =
         'admin_audit_logs',
         'users',
         'customer_sessions',
+        'customer_otps',
         'identity_verifications',
         'matrimonial_profiles',
         'matrimonial_interests',
@@ -65,6 +66,18 @@ describe('MongoDB Atlas Migration — Schemas, Security & Fail-Closed API', () =
         'horoscope_settings',
         'horoscope_entries',
         'saved_birth_profiles',
+        'wallet_transactions',
+        'astrology_customers',
+        'astrology_customer_sessions',
+        'astrology_customer_otps',
+        'astrology_customer_activities',
+        'counters',
+        'astrologer_applications',
+        'astrologer_documents',
+        'astrologer_accounts',
+        'astrologer_sessions',
+        'astrologer_password_reset_tokens',
+        'astrologer_activity_logs',
       ]);
     });
 

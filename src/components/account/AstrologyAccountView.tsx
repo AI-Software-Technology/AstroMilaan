@@ -1,436 +1,522 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  Calendar,
+  User,
+  Compass,
+  Package,
+  Wallet,
+  MapPin,
+  ShieldCheck,
+  CheckCircle2,
+  LogIn,
+  UserPlus,
+  RefreshCw,
+} from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { AstroAccountSubTab } from '../../types';
-import { ASTROLOGY_PACKAGES } from '../../data/mockData';
-import { ImageWithFallback } from '../common/ImageWithFallback';
+import {
+  apiService,
+  type CustomerAddressRecord,
+  type CustomerConsultationItem,
+  type CustomerOrderRecord,
+  type CustomerProfileCompletionInfo,
+  type CustomerWalletSummary,
+  type SafeCustomerProfile,
+} from '../../services/apiService';
+import {
+  CustomerBirthDetailsTab,
+  CustomerProfileTab,
+} from './CustomerProfileAndBirthTabs';
+import {
+  CustomerAddressesTab,
+  CustomerConsultationsTab,
+  CustomerOrdersTab,
+  CustomerWalletTab,
+} from './CustomerActivityAndAddressTabs';
+
+const ACCOUNT_TABS: { id: AstroAccountSubTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
+  { id: 'consultations', label: 'My Consultations', icon: Calendar },
+  { id: 'profile', label: 'Customer Profile', icon: User },
+  { id: 'birth_chart', label: 'Birth Details & Kundli', icon: Compass },
+  { id: 'orders', label: 'Product Orders & Tracking', icon: Package },
+  { id: 'wallet', label: 'My Wallet', icon: Wallet },
+  { id: 'addresses', label: 'Saved Addresses', icon: MapPin },
+];
 
 export const AstrologyAccountView: React.FC = () => {
-  const { 
-    user, 
+  const {
+    user,
     currentTab,
-    astroAccountSubTab, 
-    setAstroAccountSubTab, 
-    consultations, 
-    astroOrders, 
-    addWalletFunds,
-    astrologers,
-    startAstroTrial,
-    showToast
+    setCurrentTab,
+    astroAccountSubTab,
+    setAstroAccountSubTab,
+    hasServerCustomerSession,
+    isCustomerSessionHydrating,
+    hydrateAuthenticatedCustomer,
+    openAuthModal,
+    showToast,
   } = useApp();
 
-  const [walletAmount, setWalletAmount] = useState('1000');
+  const [customerProfile, setCustomerProfile] = useState<SafeCustomerProfile | null>(null);
+  const [completion, setCompletion] = useState<CustomerProfileCompletionInfo | null>(null);
+  const [consultations, setConsultations] = useState<CustomerConsultationItem[]>([]);
+  const [orders, setOrders] = useState<CustomerOrderRecord[]>([]);
+  const [wallet, setWallet] = useState<CustomerWalletSummary | null>(null);
+  const [addresses, setAddresses] = useState<CustomerAddressRecord[]>([]);
 
-  React.useEffect(() => {
+  const [loadingProfile, setLoadingProfile] = useState(false);
+  const [loadingConsultations, setLoadingConsultations] = useState(false);
+  const [loadingOrders, setLoadingOrders] = useState(false);
+  const [loadingWallet, setLoadingWallet] = useState(false);
+  const [loadingAddresses, setLoadingAddresses] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  useEffect(() => {
     if (currentTab === 'my_consultations') {
       setAstroAccountSubTab('consultations');
     }
   }, [currentTab, setAstroAccountSubTab]);
 
-  const tabs: { id: AstroAccountSubTab; label: string; icon: string }[] = [
-    { id: 'consultations', label: 'My Consultations', icon: '🔮' },
-    { id: 'profile', label: 'Customer Profile', icon: '👤' },
-    { id: 'birth_chart', label: 'Birth Details & Kundli', icon: '🪐' },
-    { id: 'packages', label: 'Astrology Packages & Minutes', icon: '⏳' },
-    { id: 'orders', label: 'Product Orders & Tracking', icon: '📦' },
-    { id: 'wallet', label: 'Demo Wallet & Balance', icon: '💳' },
-    { id: 'addresses', label: 'Saved Addresses', icon: '📍' },
-    { id: 'preferences', label: 'Preferences & Privacy', icon: '🛡️' }
-  ];
+  // Ensure active sub-tab always belongs to the 6 valid Milestone B tabs
+  useEffect(() => {
+    const validIds = new Set<AstroAccountSubTab>(ACCOUNT_TABS.map((t) => t.id));
+    if (!validIds.has(astroAccountSubTab)) {
+      setAstroAccountSubTab('profile');
+    }
+  }, [astroAccountSubTab, setAstroAccountSubTab]);
 
-  const upcomingConsultations = consultations.filter(c => c.status === 'scheduled');
-  const pastConsultations = consultations.filter(c => c.status === 'completed');
+  const loadAccountOverview = useCallback(async () => {
+    if (!hasServerCustomerSession) {
+      setCustomerProfile(null);
+      setCompletion(null);
+      setConsultations([]);
+      setOrders([]);
+      setWallet(null);
+      setAddresses([]);
+      return;
+    }
+
+    setLoadingProfile(true);
+    setLoadingConsultations(true);
+    setLoadingOrders(true);
+    setLoadingWallet(true);
+    setLoadingAddresses(true);
+    setLoadError(null);
+
+    try {
+      const [meRes, consRes, ordRes, walRes, addrRes] = await Promise.all([
+        apiService.getCustomerAccountMe(),
+        apiService.getCustomerConsultations(),
+        apiService.getCustomerOrders(),
+        apiService.getCustomerWalletSummary(),
+        apiService.getCustomerAddresses(),
+      ]);
+
+      setCustomerProfile(meRes.customer);
+      setCompletion(meRes.profileCompletion || null);
+      hydrateAuthenticatedCustomer(meRes.customer);
+      setConsultations(consRes.consultations || []);
+      setOrders(ordRes.orders || []);
+      setWallet(walRes.wallet || null);
+      setAddresses(addrRes.addresses || []);
+    } catch (err: any) {
+      setLoadError(err?.message || 'Unable to load your customer account data.');
+    } finally {
+      setLoadingProfile(false);
+      setLoadingConsultations(false);
+      setLoadingOrders(false);
+      setLoadingWallet(false);
+      setLoadingAddresses(false);
+    }
+  }, [hasServerCustomerSession, hydrateAuthenticatedCustomer]);
+
+  useEffect(() => {
+    void loadAccountOverview();
+  }, [loadAccountOverview, user.id]);
+
+  // Refresh active tab's live resource when switching tabs so newly placed orders/bookings appear immediately
+  useEffect(() => {
+    if (!hasServerCustomerSession) return;
+    if (astroAccountSubTab === 'consultations') {
+      apiService
+        .getCustomerConsultations()
+        .then((res) => setConsultations(res.consultations || []))
+        .catch(() => undefined);
+    } else if (astroAccountSubTab === 'orders') {
+      apiService
+        .getCustomerOrders()
+        .then((res) => setOrders(res.orders || []))
+        .catch(() => undefined);
+    } else if (astroAccountSubTab === 'wallet') {
+      apiService
+        .getCustomerWalletSummary()
+        .then((res) => setWallet(res.wallet || null))
+        .catch(() => undefined);
+    } else if (astroAccountSubTab === 'addresses') {
+      apiService
+        .getCustomerAddresses()
+        .then((res) => setAddresses(res.addresses || []))
+        .catch(() => undefined);
+    }
+  }, [astroAccountSubTab, hasServerCustomerSession]);
+
+  const handleProfileUpdated = useCallback(
+    (updated: SafeCustomerProfile, nextCompletion?: CustomerProfileCompletionInfo) => {
+      setCustomerProfile(updated);
+      if (nextCompletion) {
+        setCompletion(nextCompletion);
+      } else {
+        setCompletion({
+          percent: updated.profileCompletionPercent,
+          completed: updated.profileCompleted,
+          completedFields: 0,
+          totalFields: 12,
+          missingFields: [],
+        });
+      }
+      hydrateAuthenticatedCustomer(updated);
+    },
+    [hydrateAuthenticatedCustomer]
+  );
+
+  // Unauthenticated Guard
+  if (isCustomerSessionHydrating) {
+    return (
+      <div className="w-full bg-[#FAF8F5] min-h-[calc(100vh-140px)] py-16 px-4 flex items-center justify-center">
+        <div className="bg-white rounded-2xl border border-[#F0E2C5] px-8 py-6 text-center text-sm text-[#6B4A35] shadow-xs">
+          Verifying your ASTRO MILAAN session...
+        </div>
+      </div>
+    );
+  }
+
+  if (!hasServerCustomerSession) {
+    return (
+      <div className="w-full bg-[#FAF8F5] min-h-[calc(100vh-140px)] py-16 px-4 flex items-center justify-center">
+        <div
+          data-testid="account-auth-required"
+          className="max-w-md w-full bg-white rounded-2xl border border-[#E8C067] p-8 text-center shadow-sm space-y-5"
+        >
+          <div className="w-14 h-14 rounded-2xl bg-[#FFF6DF] border border-[#E8C067] text-[#6B2B12] flex items-center justify-center mx-auto">
+            <ShieldCheck className="w-7 h-7" />
+          </div>
+          <div className="space-y-1.5">
+            <h1 className="font-serif text-2xl font-bold text-[#3B180A]">
+              Sign In to Your Customer Account
+            </h1>
+            <p className="text-xs text-[#6B4A35] leading-relaxed">
+              Access your ASTRO MILAAN consultations, personal astrology biodata, Vedic Kundli coordinates, store orders, wallet balance, and saved delivery addresses.
+            </p>
+          </div>
+          <div className="flex flex-col sm:flex-row gap-3 pt-1">
+            <button
+              type="button"
+              onClick={() => openAuthModal('login', 'astro_account')}
+              className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-[#6B2B12] hover:bg-[#54200C] text-white text-xs font-bold cursor-pointer"
+            >
+              <LogIn className="w-4 h-4" />
+              <span>Login</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => openAuthModal('signup', 'astro_account')}
+              className="flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl bg-[#FFC43D] hover:bg-[#eab233] text-[#3B180A] border border-[#D99B26] text-xs font-bold cursor-pointer"
+            >
+              <UserPlus className="w-4 h-4" />
+              <span>Sign Up</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const effectiveProfile: SafeCustomerProfile = customerProfile || {
+    id: user.id,
+    fullName: user.fullName,
+    email: user.email,
+    mobile: user.phone,
+    phone: user.phone,
+    role: 'CUSTOMER',
+    mobileVerified: Boolean(user.mobileVerified),
+    emailVerified: Boolean(user.emailVerified),
+    profileCompleted: Boolean(user.profileCompleted),
+    profileCompletionPercent: user.profileCompletionPercent ?? 0,
+    registrationSource: 'WEB',
+    accountStatus: user.accountStatus || 'ACTIVE',
+    walletBalance: user.walletBalance ?? 0,
+    createdAt: user.createdAt || new Date().toISOString(),
+    updatedAt: user.createdAt || new Date().toISOString(),
+    lastLoginAt: user.lastLoginAt || null,
+    gender: (user.gender as 'Male' | 'Female' | 'Other' | null) || null,
+    dateOfBirth: user.birthDetails?.dob || '',
+    timeOfBirth: user.birthDetails?.time || '',
+    placeOfBirth: user.birthDetails?.place || '',
+    birthCountry: user.birthCountry || '',
+    birthState: user.birthState || user.state || '',
+    birthCity: user.birthCity || user.city || '',
+    state: user.state || user.birthState || '',
+    city: user.city || user.birthCity || '',
+    currentLocation: user.currentLocation || '',
+    maritalStatus: user.maritalStatus || '',
+    occupation: user.occupation || '',
+    profilePhotoUrl: user.profilePhotoUrl || null,
+    birthCoordinates: user.birthCoordinates || {
+      latitude: null,
+      longitude: null,
+      timezone: null,
+      timezoneOffset: null,
+      moonSignRashi: null,
+      moonSignSanskrit: null,
+      moonSignEnglish: null,
+      nakshatra: null,
+      nakshatraPada: null,
+      ascendantLagna: null,
+      ayanamshaSystem: 'Standard Lahiri (Chitra Paksha)',
+      ayanamshaValueDeg: null,
+      status: 'PENDING',
+      calculatedAt: null,
+    },
+    savedAddressCount: addresses.length,
+  };
+
+  const initials = (effectiveProfile.fullName || 'AM')
+    .trim()
+    .split(/\s+/)
+    .map((p) => p[0])
+    .slice(0, 2)
+    .join('')
+    .toUpperCase();
+
+  const pct = completion ? completion.percent : effectiveProfile.profileCompletionPercent ?? 0;
+  const isComplete = completion ? completion.completed : Boolean(effectiveProfile.profileCompleted);
+  const walletBalanceValue = wallet?.availableBalance ?? effectiveProfile.walletBalance ?? 0;
+  const moonSignDisplay =
+    effectiveProfile.birthCoordinates?.status === 'CALCULATED' &&
+    effectiveProfile.birthCoordinates?.moonSignRashi
+      ? effectiveProfile.birthCoordinates.moonSignRashi
+      : 'Pending';
 
   return (
-    <div className="w-full bg-[#FAF8F5] min-h-[calc(100vh-140px)] py-8 lg:py-12">
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-8">
-        
-        {/* Profile Summary Header */}
-        <div className="bg-white rounded-2xl border border-amber-200/80 p-6 sm:p-8 shadow-xs flex flex-col md:flex-row items-start md:items-center justify-between gap-6">
-          <div className="flex items-center gap-5">
-            <div className="w-20 h-20 rounded-2xl overflow-hidden border-2 border-[#FFC43D] shadow-xs shrink-0">
-              <ImageWithFallback
-                src={user.avatarUrl}
-                alt={`Profile photo of ${user.fullName}`}
-                fallbackTitle={user.fullName}
-                className="w-full h-full object-cover"
-              />
+    <div
+      className="w-full bg-[#FAF8F5] min-h-[calc(100vh-140px)] py-8 lg:py-10"
+      data-testid="astrology-account-view"
+    >
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-6">
+        {/* Account Summary Header */}
+        <div className="bg-white rounded-2xl border border-[#E8C067]/70 p-5 sm:p-7 shadow-2xs flex flex-col lg:flex-row items-start lg:items-center justify-between gap-5">
+          <div className="flex items-center gap-4 min-w-0">
+            <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-full overflow-hidden border-2 border-[#FFC43D] shadow-xs shrink-0 bg-[#6B2B12] text-[#FFC43D] flex items-center justify-center font-serif text-xl sm:text-2xl font-bold">
+              {effectiveProfile.profilePhotoUrl ? (
+                <img
+                  src={effectiveProfile.profilePhotoUrl}
+                  alt={effectiveProfile.fullName}
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                <span>{initials}</span>
+              )}
             </div>
-            <div className="space-y-1">
-              <div className="flex items-center gap-2">
-                <h1 className="font-serif text-2xl sm:text-3xl font-medium text-neutral-900">
-                  {user.fullName}
+
+            <div className="min-w-0 space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <h1 className="font-serif text-2xl sm:text-3xl font-bold text-[#3B180A] truncate">
+                  {effectiveProfile.fullName}
                 </h1>
-                <span className="text-[11px] font-bold text-[#85420E] bg-[#FFF6DF] border border-[#FFC43D]/50 px-2 py-0.5 rounded">
-                  Astrology Member
+                <span
+                  className={`inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-0.5 rounded-full ${
+                    effectiveProfile.mobileVerified
+                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                      : 'bg-amber-50 text-amber-800 border border-amber-200'
+                  }`}
+                >
+                  <CheckCircle2 className="w-3 h-3" />
+                  {effectiveProfile.mobileVerified ? 'Mobile Verified' : 'Mobile Unverified'}
+                </span>
+                <span
+                  className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full tabular-nums ${
+                    isComplete
+                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                      : 'bg-[#FFF6DF] text-[#85420E] border border-[#F2D590]'
+                  }`}
+                >
+                  Profile {pct}%
                 </span>
               </div>
-              <p className="text-xs text-neutral-500">
-                {user.email} · {user.phone}
+
+              <p className="text-xs text-[#6B4A35] truncate">
+                {effectiveProfile.email} • +91 {effectiveProfile.mobile || effectiveProfile.phone}
               </p>
-              <div className="flex items-center gap-2 text-xs text-neutral-600 pt-1">
-                <span>Rashi: <strong>{user.birthDetails?.rashi || 'Simha (Leo)'}</strong></span>
-                <span>·</span>
-                <span>Nakshatra: <strong>{user.birthDetails?.nakshatra || 'Purva Phalguni'}</strong></span>
+
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#6B4A35] pt-0.5">
+                <span>
+                  Vedic Moon Sign (Rashi):{' '}
+                  <strong className="text-[#3B180A]">{moonSignDisplay}</strong>
+                </span>
+                {effectiveProfile.birthCoordinates?.status === 'CALCULATED' &&
+                  effectiveProfile.birthCoordinates?.nakshatra && (
+                    <>
+                      <span>•</span>
+                      <span>
+                        Nakshatra:{' '}
+                        <strong className="text-[#3B180A]">
+                          {effectiveProfile.birthCoordinates.nakshatra}
+                        </strong>
+                      </span>
+                    </>
+                  )}
               </div>
             </div>
           </div>
 
-          {/* Quick Metrics */}
-          <div className="flex flex-wrap items-center gap-4 text-xs">
-            <div className="bg-[#FAF8F5] border border-neutral-200 px-4 py-2.5 rounded-xl">
-              <span className="text-neutral-500 block text-[10px] uppercase tracking-wider">Consultation Time</span>
-              <span className="font-mono font-bold text-base text-[#85420E]">
-                {user.astrologyConsultationMinutesRemaining} Mins Available
+          {/* Real Account Metrics (NO Demo Wallet shortcuts) */}
+          <div className="flex flex-wrap items-center gap-3 w-full lg:w-auto justify-start lg:justify-end">
+            <button
+              type="button"
+              onClick={() => setAstroAccountSubTab('wallet')}
+              className="bg-[#FFFDF8] hover:bg-[#FFF8E6] border border-[#E8C067] px-4 py-2.5 rounded-xl text-left transition-colors cursor-pointer"
+            >
+              <span className="text-[#7A5B47] block text-[10px] uppercase tracking-wider font-semibold">
+                My Wallet
               </span>
-            </div>
-            <div className="bg-[#FAF8F5] border border-neutral-200 px-4 py-2.5 rounded-xl">
-              <span className="text-neutral-500 block text-[10px] uppercase tracking-wider">Demo Wallet</span>
-              <span className="font-mono font-bold text-base text-neutral-900">
-                ₹{user.walletBalance.toLocaleString()}
+              <span className="font-serif font-bold text-lg text-[#3B180A] tabular-nums">
+                ₹{walletBalanceValue.toLocaleString('en-IN')}
               </span>
-            </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setAstroAccountSubTab('consultations')}
+              className="bg-[#FFFDF8] hover:bg-[#FFF8E6] border border-[#F0E2C5] px-4 py-2.5 rounded-xl text-left transition-colors cursor-pointer"
+            >
+              <span className="text-[#7A5B47] block text-[10px] uppercase tracking-wider font-semibold">
+                Consultations
+              </span>
+              <span className="font-serif font-bold text-lg text-[#3B180A] tabular-nums">
+                {consultations.length}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setAstroAccountSubTab('orders')}
+              className="bg-[#FFFDF8] hover:bg-[#FFF8E6] border border-[#F0E2C5] px-4 py-2.5 rounded-xl text-left transition-colors cursor-pointer"
+            >
+              <span className="text-[#7A5B47] block text-[10px] uppercase tracking-wider font-semibold">
+                Store Orders
+              </span>
+              <span className="font-serif font-bold text-lg text-[#3B180A] tabular-nums">
+                {orders.length}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void loadAccountOverview()}
+              disabled={loadingProfile}
+              title="Refresh account data"
+              className="p-2.5 rounded-xl border border-[#F0E2C5] bg-white hover:bg-[#FFF8E6] text-[#6B2B12] cursor-pointer disabled:opacity-60"
+            >
+              <RefreshCw className={`w-4 h-4 ${loadingProfile ? 'animate-spin' : ''}`} />
+            </button>
           </div>
         </div>
 
-        {/* Tabbed Navigation + Content Grid */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-          
-          {/* Subtabs Menu */}
-          <div className="lg:col-span-3 bg-white rounded-2xl border border-neutral-200/80 p-3 shadow-2xs space-y-1">
-            {tabs.map(tab => {
+        {loadError && (
+          <div
+            role="alert"
+            className="p-3.5 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800 flex items-center justify-between gap-3"
+          >
+            <span>{loadError}</span>
+            <button
+              type="button"
+              onClick={() => void loadAccountOverview()}
+              className="px-3 py-1 rounded-lg bg-red-100 hover:bg-red-200 text-red-900 font-semibold cursor-pointer"
+            >
+              Retry
+            </button>
+          </div>
+        )}
+
+        {/* Sidebar Navigation (STRICTLY 6 Milestone B Tabs) + Content */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          <nav
+            aria-label="Customer Account Sections"
+            data-testid="account-sidebar-nav"
+            className="lg:col-span-3 bg-white rounded-2xl border border-[#F0E2C5] p-2.5 shadow-2xs flex lg:flex-col gap-1 overflow-x-auto"
+          >
+            {ACCOUNT_TABS.map((tab) => {
+              const Icon = tab.icon;
               const isActive = astroAccountSubTab === tab.id;
               return (
                 <button
                   key={tab.id}
+                  type="button"
+                  data-testid={`account-tab-${tab.id}`}
                   onClick={() => setAstroAccountSubTab(tab.id)}
-                  className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-xs font-medium transition-colors cursor-pointer text-left ${
+                  className={`flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl text-xs font-semibold transition-colors cursor-pointer text-left whitespace-nowrap lg:w-full ${
                     isActive
-                      ? 'bg-[#FFF6DF] text-[#85420E] font-semibold border border-[#FFC43D]/40 shadow-2xs'
-                      : 'text-neutral-700 hover:bg-neutral-50'
+                      ? 'bg-[#6B2B12] text-white shadow-2xs'
+                      : 'text-[#5A3A28] hover:bg-[#FFF8E6] hover:text-[#3B180A]'
                   }`}
                 >
-                  <span className="text-base">{tab.icon}</span>
+                  <Icon className={`w-4 h-4 shrink-0 ${isActive ? 'text-[#FFC43D]' : 'text-[#85420E]'}`} />
                   <span>{tab.label}</span>
                 </button>
               );
             })}
-          </div>
+          </nav>
 
-          {/* Tab Content Panel */}
-          <div className="lg:col-span-9 bg-white rounded-2xl border border-neutral-200/80 p-6 sm:p-8 shadow-2xs">
-            
-            {/* SUBTAB: MY CONSULTATIONS */}
+          <div className="lg:col-span-9 min-w-0">
             {astroAccountSubTab === 'consultations' && (
-              <div className="space-y-8">
-                <div>
-                  <h3 className="font-serif text-xl font-medium text-neutral-900">
-                    My Astrology Consultations
-                  </h3>
-                  <p className="text-xs text-neutral-500 mt-0.5">
-                    History of scheduled, upcoming, and completed chat and video sessions with certified scholars.
-                  </p>
-                </div>
-
-                {/* Upcoming Appointments */}
-                <div className="space-y-4">
-                  <span className="text-xs font-bold uppercase tracking-wider text-emerald-800 flex items-center gap-2">
-                    <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-                    Upcoming Scheduled Sessions ({upcomingConsultations.length})
-                  </span>
-
-                  {upcomingConsultations.length > 0 ? (
-                    upcomingConsultations.map(cons => {
-                      const astro = astrologers.find(a => a.id === cons.astrologerId) || astrologers[0];
-                      return (
-                        <div key={cons.id} className="p-5 rounded-xl border border-emerald-200 bg-emerald-50/30 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
-                          <div className="flex items-center gap-4">
-                            <div className="w-14 h-14 rounded-xl overflow-hidden shrink-0 border border-emerald-200 bg-white">
-                              <ImageWithFallback src={cons.astrologerPhoto} alt={`Portrait of ${cons.astrologerName}`} fallbackTitle={cons.astrologerName} className="w-14 h-14 object-cover" />
-                            </div>
-                            <div className="space-y-0.5">
-                              <div className="flex items-center gap-2">
-                                <h4 className="font-serif text-base font-semibold text-neutral-900">{cons.astrologerName}</h4>
-                                <span className="px-2 py-0.2 rounded text-[10px] font-bold bg-emerald-200 text-emerald-900">SCHEDULED</span>
-                              </div>
-                              <p className="text-xs text-neutral-600">{cons.astrologerTitle} · {cons.type === 'video' ? '1-on-1 Video' : 'Private Chat'}</p>
-                              <p className="text-xs text-neutral-800 font-medium">🗓 {cons.scheduledDate} at {cons.scheduledTimeSlot} ({cons.durationMinutes} mins)</p>
-                            </div>
-                          </div>
-
-                          <button
-                            onClick={() => startAstroTrial(astro, cons.type)}
-                            className="px-4 py-2 rounded-lg bg-[#FFC43D] hover:bg-[#eab233] text-[#29252A] text-xs font-semibold cursor-pointer shadow-xs self-stretch sm:self-auto text-center"
-                          >
-                            Launch Session (Demo) →
-                          </button>
-                        </div>
-                      );
-                    })
-                  ) : (
-                    <div className="p-4 rounded-xl border border-neutral-200 text-center text-xs text-neutral-500">
-                      No upcoming consultations scheduled right now.
-                    </div>
-                  )}
-                </div>
-
-                {/* Past Completed Consultations & Suggested Remedies */}
-                <div className="space-y-4 pt-4 border-t border-neutral-200">
-                  <span className="text-xs font-bold uppercase tracking-wider text-neutral-500">
-                    Completed Consultations & Remedies Log ({pastConsultations.length})
-                  </span>
-
-                  {pastConsultations.length > 0 ? (
-                    pastConsultations.map(cons => (
-                      <div key={cons.id} className="p-5 rounded-xl border border-neutral-200 bg-[#FAF8F5] space-y-3">
-                        <div className="flex justify-between items-start">
-                          <div>
-                            <h4 className="font-serif text-base font-semibold text-neutral-900">{cons.astrologerName}</h4>
-                            <p className="text-xs text-neutral-500">{cons.astrologerTitle} · {cons.type === 'chat' ? 'Private Chat' : 'Video Call'}</p>
-                          </div>
-                          <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-neutral-200 text-neutral-700">COMPLETED</span>
-                        </div>
-
-                        {cons.birthDetails && (
-                          <div className="text-xs text-neutral-600 bg-white p-3 rounded-lg border border-neutral-100">
-                            <strong>Query Topic:</strong> {cons.birthDetails.topic}
-                          </div>
-                        )}
-
-                        {cons.summaryNotes && (
-                          <div className="space-y-1">
-                            <span className="text-xs font-semibold text-neutral-800">Astrological Summary Notes:</span>
-                            <p className="text-xs text-neutral-700 italic bg-amber-50/50 p-3 rounded-lg border border-amber-200/60">
-                              “{cons.summaryNotes}”
-                            </p>
-                          </div>
-                        )}
-
-                        {cons.remediesRecommended && cons.remediesRecommended.length > 0 && (
-                          <div className="space-y-1.5 pt-1">
-                            <span className="text-xs font-semibold text-[#85420E]">Recommended Remedies:</span>
-                            <ul className="text-xs text-neutral-700 space-y-1 list-disc list-inside">
-                              {cons.remediesRecommended.map((rem, idx) => (
-                                <li key={idx}>{rem}</li>
-                              ))}
-                            </ul>
-                          </div>
-                        )}
-                      </div>
-                    ))
-                  ) : (
-                    <div className="p-4 rounded-xl border border-neutral-200 text-center text-xs text-neutral-500">
-                      No completed consultations logged yet.
-                    </div>
-                  )}
-                </div>
-              </div>
+              <CustomerConsultationsTab
+                consultations={consultations}
+                loading={loadingConsultations}
+                onExploreAstrologers={() => setCurrentTab('astrologers')}
+              />
             )}
 
-            {/* SUBTAB: BIRTH DETAILS & KUNDLI */}
-            {astroAccountSubTab === 'birth_chart' && (
-              <div className="space-y-6">
-                <div>
-                  <h3 className="font-serif text-xl font-medium text-neutral-900">
-                    Birth Details & Astronomical Chart Coordinates
-                  </h3>
-                  <p className="text-xs text-neutral-500 mt-0.5">
-                    Your saved birth coordinates used automatically during astrologer consultations.
-                  </p>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
-                  <div className="p-4 rounded-xl border border-neutral-200 bg-[#FAF8F5] space-y-1">
-                    <span className="text-neutral-500 uppercase tracking-wider text-[10px]">Date of Birth</span>
-                    <span className="font-mono text-sm font-semibold text-neutral-900 block">{user.birthDetails?.dob || '1995-08-24'}</span>
-                  </div>
-                  <div className="p-4 rounded-xl border border-neutral-200 bg-[#FAF8F5] space-y-1">
-                    <span className="text-neutral-500 uppercase tracking-wider text-[10px]">Time of Birth</span>
-                    <span className="font-mono text-sm font-semibold text-neutral-900 block">{user.birthDetails?.time || '06:45 AM'}</span>
-                  </div>
-                  <div className="p-4 rounded-xl border border-neutral-200 bg-[#FAF8F5] space-y-1">
-                    <span className="text-neutral-500 uppercase tracking-wider text-[10px]">Place of Birth</span>
-                    <span className="font-medium text-sm text-neutral-900 block">{user.birthDetails?.place || 'Mumbai, Maharashtra, India'}</span>
-                  </div>
-                  <div className="p-4 rounded-xl border border-neutral-200 bg-[#FAF8F5] space-y-1">
-                    <span className="text-neutral-500 uppercase tracking-wider text-[10px]">Vedic Moon Sign (Rashi)</span>
-                    <span className="font-medium text-sm text-[#85420E] block">{user.birthDetails?.rashi || 'Simha (Leo)'}</span>
-                  </div>
-                </div>
-
-                <div className="p-4 rounded-xl border border-amber-200 bg-[#FFF6DF]/60 text-xs text-[#85420E] space-y-1">
-                  <strong>Digital Kundli Integration:</strong>
-                  <p className="leading-relaxed">Your charts are generated using standard Lahiri Ayanamsha (Chitra Paksha). Birth coordinates remain private to you and your consulting astrologer.</p>
-                </div>
-              </div>
-            )}
-
-            {/* SUBTAB: PACKAGES & MINUTES */}
-            {astroAccountSubTab === 'packages' && (
-              <div className="space-y-6">
-                <div>
-                  <h3 className="font-serif text-xl font-medium text-neutral-900">
-                    Astrology Consultation Packages & Minutes
-                  </h3>
-                  <p className="text-xs text-neutral-500 mt-0.5">
-                    Prepaid minutes strictly reserved for astrologer chat and video sessions.
-                  </p>
-                </div>
-
-                <div className="p-5 rounded-xl border border-amber-200 bg-[#FFF6DF]/70 flex items-center justify-between">
-                  <div>
-                    <span className="text-[10px] font-bold uppercase tracking-wider text-[#85420E]">Current Active Balance</span>
-                    <span className="font-mono text-2xl font-bold text-neutral-900 block mt-0.5">
-                      {user.astrologyConsultationMinutesRemaining} Minutes
-                    </span>
-                    <span className="text-xs text-neutral-600">Package: {user.astrologyActivePackage || 'Welcome Consultation Bundle'}</span>
-                  </div>
-                  <button
-                    onClick={() => {
-                      showToast('Demo packages can be topped up via wallet.', 'info');
-                    }}
-                    className="px-4 py-2 rounded-lg bg-[#FFC43D] text-[#29252A] text-xs font-semibold cursor-pointer shadow-2xs"
-                  >
-                    Recharge Minutes
-                  </button>
-                </div>
-
-                <div className="space-y-3">
-                  <h4 className="font-serif text-sm font-semibold text-neutral-900">Available Consultation Bundles</h4>
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                    {ASTROLOGY_PACKAGES.map(pkg => (
-                      <div key={pkg.id} className="p-4 rounded-xl border border-neutral-200 bg-white space-y-2 text-xs">
-                        <span className="font-semibold text-neutral-900 block truncate">{pkg.name}</span>
-                        <div className="flex justify-between items-baseline">
-                          <span className="font-mono text-lg font-bold text-[#85420E]">₹{pkg.price}</span>
-                          <span className="text-neutral-500">{pkg.durationMinutes} Mins</span>
-                        </div>
-                        <p className="text-[11px] text-neutral-500">{pkg.description}</p>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* SUBTAB: ORDERS & TRACKING */}
-            {astroAccountSubTab === 'orders' && (
-              <div className="space-y-6">
-                <div>
-                  <h3 className="font-serif text-xl font-medium text-neutral-900">
-                    Astrology Store Orders & Tracking
-                  </h3>
-                  <p className="text-xs text-neutral-500 mt-0.5">
-                    Track packaging, Vedic energization status, and express courier dispatch.
-                  </p>
-                </div>
-
-                {astroOrders.length > 0 ? (
-                  <div className="space-y-4">
-                    {astroOrders.map(order => (
-                      <div key={order.id} className="p-5 rounded-xl border border-neutral-200 bg-[#FAF8F5] space-y-3 text-xs">
-                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2 border-b border-neutral-200">
-                          <div>
-                            <span className="font-mono font-bold text-sm text-neutral-900">#{order.id}</span>
-                            <span className="text-neutral-500 block text-[11px]">Placed on {order.date} · Tracking: {order.trackingNumber}</span>
-                          </div>
-                          <span className="px-2.5 py-1 rounded bg-[#FFF6DF] text-[#85420E] font-bold self-start sm:self-auto">
-                            {order.status.toUpperCase()} (ENERGIZED)
-                          </span>
-                        </div>
-
-                        <div className="space-y-1.5">
-                          {order.items.map(it => (
-                            <div key={it.id} className="flex justify-between items-center text-neutral-800">
-                              <span>{it.quantity}x {it.product.name} {it.selectedOption ? `(${it.selectedOption})` : ''}</span>
-                              <span className="font-mono">₹{(it.product.price * it.quantity).toLocaleString()}</span>
-                            </div>
-                          ))}
-                        </div>
-
-                        <div className="pt-2 border-t border-neutral-200 flex justify-between items-center text-neutral-700">
-                          <span>Recipient: {order.recipientName} ({order.deliveryAddress})</span>
-                          <span className="font-mono font-bold text-neutral-900">Total: ₹{order.totalAmount.toLocaleString()}</span>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <div className="p-8 text-center border border-neutral-200 rounded-xl space-y-2">
-                    <p className="text-xs text-neutral-500">No Astrology store orders placed yet.</p>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* SUBTAB: WALLET */}
-            {astroAccountSubTab === 'wallet' && (
-              <div className="space-y-6">
-                <div>
-                  <h3 className="font-serif text-xl font-medium text-neutral-900">Demo Wallet & Funds</h3>
-                  <p className="text-xs text-neutral-500 mt-0.5">Manage simulated funds for consultation bookings and sacred items.</p>
-                </div>
-
-                <div className="p-6 rounded-xl border border-amber-200 bg-[#FFF6DF]/60 flex items-center justify-between">
-                  <div>
-                    <span className="text-xs text-neutral-500 block">Available Balance</span>
-                    <span className="font-mono text-3xl font-bold text-neutral-900">₹{user.walletBalance.toLocaleString()}</span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="number"
-                      value={walletAmount}
-                      onChange={e => setWalletAmount(e.target.value)}
-                      className="w-24 px-3 py-2 rounded-lg border border-neutral-300 text-xs bg-white text-neutral-900 font-mono"
-                    />
-                    <button
-                      onClick={() => addWalletFunds(Number(walletAmount) || 1000)}
-                      className="px-4 py-2 rounded-lg bg-[#FFC43D] text-[#29252A] text-xs font-semibold cursor-pointer shadow-xs"
-                    >
-                      + Add Funds (Demo)
-                    </button>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* SUBTAB: PROFILE */}
             {astroAccountSubTab === 'profile' && (
-              <div className="space-y-4 text-xs">
-                <h3 className="font-serif text-xl font-medium text-neutral-900">Astrology Customer Profile</h3>
-                <div className="grid grid-cols-2 gap-4">
-                  <div><strong>Full Name:</strong> {user.fullName}</div>
-                  <div><strong>Email:</strong> {user.email}</div>
-                  <div><strong>Phone:</strong> {user.phone}</div>
-                  <div><strong>City:</strong> {user.city}</div>
-                </div>
-              </div>
+              <CustomerProfileTab
+                customer={effectiveProfile}
+                completion={completion}
+                onProfileUpdated={handleProfileUpdated}
+                showToast={showToast}
+              />
             )}
 
-            {/* SUBTAB: ADDRESSES */}
+            {astroAccountSubTab === 'birth_chart' && (
+              <CustomerBirthDetailsTab
+                customer={effectiveProfile}
+                onProfileUpdated={handleProfileUpdated}
+                showToast={showToast}
+              />
+            )}
+
+            {astroAccountSubTab === 'orders' && (
+              <CustomerOrdersTab
+                orders={orders}
+                loading={loadingOrders}
+                onExploreStore={() => setCurrentTab('astro_store')}
+              />
+            )}
+
+            {astroAccountSubTab === 'wallet' && (
+              <CustomerWalletTab wallet={wallet} loading={loadingWallet} />
+            )}
+
             {astroAccountSubTab === 'addresses' && (
-              <div className="space-y-4 text-xs">
-                <h3 className="font-serif text-xl font-medium text-neutral-900">Saved Delivery Addresses</h3>
-                <div className="space-y-2">
-                  {user.savedAddresses.map(addr => (
-                    <div key={addr.id} className="p-3 border rounded-lg bg-neutral-50">
-                      <strong>{addr.name}</strong>: {addr.street}, {addr.city} {addr.postalCode}
-                    </div>
-                  ))}
-                </div>
-              </div>
+              <CustomerAddressesTab
+                addresses={addresses}
+                loading={loadingAddresses}
+                defaultCustomerName={effectiveProfile.fullName}
+                defaultCustomerMobile={effectiveProfile.mobile || effectiveProfile.phone}
+                onAddressesChanged={(nextList) => setAddresses(nextList)}
+                showToast={showToast}
+              />
             )}
-
-            {/* SUBTAB: PREFERENCES */}
-            {astroAccountSubTab === 'preferences' && (
-              <div className="space-y-4 text-xs">
-                <h3 className="font-serif text-xl font-medium text-neutral-900">Privacy & Notification Preferences</h3>
-                <p className="text-neutral-600">All consultations are strictly encrypted and anonymized during demo sessions.</p>
-              </div>
-            )}
-
           </div>
         </div>
-
       </div>
     </div>
   );

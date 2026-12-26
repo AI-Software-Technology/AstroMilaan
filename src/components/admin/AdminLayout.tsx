@@ -19,9 +19,11 @@ import { apiService } from '../../services/apiService';
 export type AdminRoute = 
   | '/admin'
   | '/admin/dashboard'
+  | '/admin/customers'
   | '/admin/users'
   | '/admin/matrimonial'
   | '/admin/astrology'
+  | '/admin/astrology-customers'
   | '/admin/astrologer-portal'
   | '/admin/gifts-store'
   | '/admin/astrology-store'
@@ -52,6 +54,12 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({
       section: 'main'
     },
     {
+      route: '/admin/customers' as AdminRoute,
+      label: 'Customer Management',
+      icon: Users,
+      section: 'main'
+    },
+    {
       route: '/admin/users' as AdminRoute,
       label: 'User & Profile Directory',
       icon: Users,
@@ -65,8 +73,14 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({
     },
     {
       route: '/admin/astrology' as AdminRoute,
-      label: 'Astrology Customer Mgmt',
+      label: 'Astrology Operations',
       icon: Sparkles,
+      section: 'experiences'
+    },
+    {
+      route: '/admin/astrology-customers' as AdminRoute,
+      label: 'Astrology Management',
+      icon: Users,
       section: 'experiences'
     },
     {

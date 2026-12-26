@@ -8,9 +8,18 @@ export interface AuthenticatedCustomer {
   fullName: string;
   email: string;
   phone: string;
+  mobile: string;
   role: string;
   accountStatus: 'active' | 'suspended';
+  mobileVerified: boolean;
+  emailVerified: boolean;
+  profileCompleted: boolean;
+  profileCompletionPercent: number;
+  registrationSource: string;
   walletBalance: number;
+  createdAt: string;
+  updatedAt: string;
+  lastLoginAt: string | null;
 }
 
 export interface AuthenticatedCustomerRequest extends Request {
@@ -167,11 +176,21 @@ export function createCustomerAuthMiddleware(store: CustomerAuthStore = defaultC
         return;
       }
 
+      const normalizedRole = String(customer.role || '').trim().toUpperCase();
+      if (normalizedRole !== 'CUSTOMER' && normalizedRole !== 'MEMBER') {
+        res.status(403).json({
+          eligible: false,
+          reason: 'FORBIDDEN',
+          error: 'Forbidden: Customer role authorization required.',
+        });
+        return;
+      }
+
       if (customer.account_status !== 'active') {
         res.status(403).json({
           eligible: false,
           reason: 'FORBIDDEN',
-          error: 'Your customer account is currently suspended.',
+          error: 'Your customer account is currently inactive.',
         });
         return;
       }
@@ -181,9 +200,23 @@ export function createCustomerAuthMiddleware(store: CustomerAuthStore = defaultC
         fullName: customer.full_name,
         email: customer.email,
         phone: customer.phone,
-        role: customer.role,
+        mobile: customer.mobile || customer.phone,
+        role: 'CUSTOMER',
         accountStatus: customer.account_status,
+        mobileVerified: Boolean(customer.mobile_verified),
+        emailVerified: Boolean(customer.email_verified),
+        profileCompleted: Boolean(customer.profile_completed),
+        profileCompletionPercent:
+          typeof customer.profile_completion_percent === 'number'
+            ? customer.profile_completion_percent
+            : customer.profile_completed
+              ? 100
+              : 0,
+        registrationSource: customer.registration_source || 'ASTRO_MILAAN',
         walletBalance: Math.max(0, Number(customer.wallet_balance) || 0),
+        createdAt: customer.created_at,
+        updatedAt: customer.updated_at,
+        lastLoginAt: customer.last_login_at ?? null,
       };
       req.customerToken = token;
       next();
@@ -194,6 +227,34 @@ export function createCustomerAuthMiddleware(store: CustomerAuthStore = defaultC
       });
     }
   };
+}
+
+export function isHttpsRequest(req: Request): boolean {
+  if (req.secure) return true;
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+  if (forwardedProto.split(',').some((p) => p.trim() === 'https')) return true;
+  return process.env.NODE_ENV === 'production';
+}
+
+export function setCustomerSessionCookie(_req: Request, res: Response, token: string): void {
+  res.cookie('customer_session', token, {
+    httpOnly: true,
+    sameSite: 'none',
+    secure: true,
+    partitioned: true,
+    path: '/',
+    maxAge: 7 * 24 * 60 * 60 * 1000,
+  });
+}
+
+export function clearCustomerSessionCookie(_req: Request, res: Response): void {
+  res.clearCookie('customer_session', {
+    httpOnly: true,
+    sameSite: 'none',
+    secure: true,
+    partitioned: true,
+    path: '/',
+  });
 }
 
 export const requireCustomerAuth = createCustomerAuthMiddleware();

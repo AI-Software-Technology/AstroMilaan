@@ -1,509 +1,754 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useApp } from '../../context/AppContext';
-import { UserRole } from '../../types';
+import { apiService } from '../../services/apiService';
+
+function evaluatePasswordStrength(password: string) {
+  const hasMinLen = password.length >= 8;
+  const hasUpper = /[A-Z]/.test(password);
+  const hasLower = /[a-z]/.test(password);
+  const hasNumber = /\d/.test(password);
+  const hasSpecial = /[^A-Za-z0-9]/.test(password);
+  const score = [hasMinLen, hasUpper && hasLower, hasNumber, hasSpecial].filter(Boolean).length;
+  const label =
+    score === 0 ? '' : score <= 1 ? 'Weak' : score === 2 ? 'Fair' : score === 3 ? 'Good' : 'Strong';
+  return { hasMinLen, hasUpper, hasLower, hasNumber, hasSpecial, score, label };
+}
 
 export const AuthModal: React.FC = () => {
   const {
-    currentTab,
     isAuthModalOpen,
-    closeAuthModal,
     authModalMode,
-    login,
-    signup
+    closeAuthModal,
+    openProfileModal,
+    hydrateAuthenticatedCustomer,
+    showToast,
   } = useApp();
 
-  const [mode, setMode] = useState<'login' | 'signup'>(authModalMode || 'login');
-  
-  // Login form state
-  const [loginEmail, setLoginEmail] = useState('arjun.mehra@example.com');
-  const [loginPassword, setLoginPassword] = useState('DemoSecure123!');
-  const [loginRole, setLoginRole] = useState<UserRole>('member');
+  const [mode, setMode] = useState<'login' | 'signup'>(authModalMode);
 
-  // Sign up form state
+  // Shared / preserved fields across Login <-> Signup tab toggle
+  const [loginIdentifier, setLoginIdentifier] = useState('');
   const [fullName, setFullName] = useState('');
-  const [signupEmail, setSignupEmail] = useState('');
-  const [signupPhone, setSignupPhone] = useState('');
-  const [signupCity, setSignupCity] = useState('');
-  const [signupPassword, setSignupPassword] = useState('');
-  const [signupRole, setSignupRole] = useState<UserRole>('member');
+  const [mobile, setMobile] = useState('');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
 
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  // Forgot password placeholder state (Login tab)
+  const [showForgotNotice, setShowForgotNotice] = useState(false);
 
-  const isAstrology =
-    currentTab === 'astrology' ||
-    currentTab === 'astro_home' ||
-    currentTab === 'astrologers' ||
-    currentTab === 'astrology_chats' ||
-    currentTab === 'live_sessions' ||
-    currentTab === 'astro_store' ||
-    currentTab === 'my_consultations' ||
-    currentTab === 'astro_account' ||
-    currentTab === 'astrologer_workspace';
+  // Signup OTP state (backend-generated Development OTP)
+  const [otpInput, setOtpInput] = useState('');
+  const [devOtpDisplay, setDevOtpDisplay] = useState<string | null>(null);
+  const [otpExpiresAt, setOtpExpiresAt] = useState<number | null>(null);
+  const [otpSecondsLeft, setOtpSecondsLeft] = useState<number>(0);
+  const [otpVerified, setOtpVerified] = useState(false);
+  const [otpSending, setOtpSending] = useState(false);
+  const [otpVerifying, setOtpVerifying] = useState(false);
 
-  // Sync mode when modal opens with a specific mode
-  React.useEffect(() => {
-    if (authModalMode) {
+  // Status & errors
+  const [submitting, setSubmitting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [infoMsg, setInfoMsg] = useState<string | null>(null);
+
+  // Sync mode when modal opens
+  useEffect(() => {
+    if (isAuthModalOpen) {
       setMode(authModalMode);
-      setErrorMessage(null);
+      setErrorMsg(null);
+      setInfoMsg(null);
+      setShowForgotNotice(false);
     }
-  }, [authModalMode]);
+  }, [authModalMode, isAuthModalOpen]);
+
+  // Lock background page scroll & listen for Escape key when modal is open
+  useEffect(() => {
+    if (!isAuthModalOpen) return;
+
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        closeAuthModal();
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isAuthModalOpen, closeAuthModal]);
+
+  // Live countdown timer for Development OTP expiry
+  useEffect(() => {
+    if (!otpExpiresAt || otpVerified) {
+      setOtpSecondsLeft(0);
+      return;
+    }
+    const tick = () => {
+      const diff = Math.max(0, Math.floor((otpExpiresAt - Date.now()) / 1000));
+      setOtpSecondsLeft(diff);
+      if (diff === 0) {
+        setDevOtpDisplay(null);
+      }
+    };
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => window.clearInterval(timer);
+  }, [otpExpiresAt, otpVerified]);
+
+  const strength = useMemo(() => evaluatePasswordStrength(password), [password]);
+  const cleanMobile = mobile.replace(/\D/g, '').slice(-10);
 
   if (!isAuthModalOpen) return null;
 
-  const validateEmail = (email: string) => {
-    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
+  const switchMode = (nextMode: 'login' | 'signup') => {
+    setErrorMsg(null);
+    setInfoMsg(null);
+    setShowForgotNotice(false);
+
+    // Sensibly carry entered identifier/email/mobile across Login <-> Signup toggle
+    if (nextMode === 'login' && !loginIdentifier.trim()) {
+      if (mobile.trim()) setLoginIdentifier(mobile.trim());
+      else if (email.trim()) setLoginIdentifier(email.trim());
+    } else if (nextMode === 'signup') {
+      const trimmed = loginIdentifier.trim();
+      if (trimmed) {
+        if (trimmed.includes('@') && !email.trim()) {
+          setEmail(trimmed);
+        } else if (/^\d{10}$/.test(trimmed.replace(/\D/g, '')) && !mobile.trim()) {
+          setMobile(trimmed.replace(/\D/g, '').slice(-10));
+        }
+      }
+    }
+
+    setMode(nextMode);
   };
 
-  const handleLoginSubmit = (e: React.FormEvent) => {
+  const resetSensitiveFields = () => {
+    setPassword('');
+    setConfirmPassword('');
+    setOtpInput('');
+    setDevOtpDisplay(null);
+    setOtpExpiresAt(null);
+    setOtpVerified(false);
+    setErrorMsg(null);
+    setInfoMsg(null);
+    setShowForgotNotice(false);
+  };
+
+  const handleMobileChange = (val: string) => {
+    const digits = val.replace(/\D/g, '').slice(0, 10);
+    setMobile(digits);
+    if (otpVerified || devOtpDisplay) {
+      setOtpVerified(false);
+      setDevOtpDisplay(null);
+      setOtpExpiresAt(null);
+      setOtpInput('');
+    }
+  };
+
+  const handleSendOtp = async () => {
+    setErrorMsg(null);
+    setInfoMsg(null);
+    if (!/^[6-9]\d{9}$/.test(cleanMobile)) {
+      setErrorMsg('Please enter a valid 10-digit Indian mobile number first.');
+      return;
+    }
+    setOtpSending(true);
+    try {
+      const res = await apiService.sendCustomerDevOtp(cleanMobile);
+      setDevOtpDisplay(res.devOtp || null);
+      setOtpExpiresAt(Date.now() + (res.expiresInSeconds || 300) * 1000);
+      setOtpVerified(false);
+      setInfoMsg(res.message || 'Development OTP generated. Enter it below to verify your mobile.');
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Unable to generate OTP right now.');
+    } finally {
+      setOtpSending(false);
+    }
+  };
+
+  const handleVerifyOtp = async () => {
+    setErrorMsg(null);
+    setInfoMsg(null);
+    if (!/^[6-9]\d{9}$/.test(cleanMobile)) {
+      setErrorMsg('Please enter a valid 10-digit mobile number.');
+      return;
+    }
+    if (!/^\d{6}$/.test(otpInput.trim())) {
+      setErrorMsg('Please enter the 6-digit OTP.');
+      return;
+    }
+    setOtpVerifying(true);
+    try {
+      const res = await apiService.verifyCustomerOtp(cleanMobile, otpInput.trim());
+      if (res.verified) {
+        setOtpVerified(true);
+        setDevOtpDisplay(null);
+        setInfoMsg('Mobile number verified successfully. You can now create your account.');
+      }
+    } catch (err: any) {
+      setOtpVerified(false);
+      setErrorMsg(err?.message || 'OTP verification failed.');
+    } finally {
+      setOtpVerifying(false);
+    }
+  };
+
+  const handleSignupSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setErrorMessage(null);
+    setErrorMsg(null);
+    setInfoMsg(null);
 
-    if (!loginEmail.trim()) {
-      setErrorMessage('Please enter your email address.');
+    if (fullName.trim().length < 2) {
+      setErrorMsg('Please enter your full name (at least 2 characters).');
       return;
     }
-    if (!validateEmail(loginEmail)) {
-      setErrorMessage('Please provide a valid email format (e.g., name@domain.com).');
+    if (!/^[6-9]\d{9}$/.test(cleanMobile)) {
+      setErrorMsg('Please enter a valid 10-digit Indian mobile number.');
       return;
     }
-    if (!loginPassword || loginPassword.length < 6) {
-      setErrorMessage('Password must be at least 6 characters long.');
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email.trim())) {
+      setErrorMsg('Please enter a valid email address.');
+      return;
+    }
+    if (
+      !strength.hasMinLen ||
+      !strength.hasUpper ||
+      !strength.hasLower ||
+      !strength.hasNumber
+    ) {
+      setErrorMsg(
+        'Password must be at least 8 characters and include uppercase, lowercase, and a number.'
+      );
+      return;
+    }
+    if (password !== confirmPassword) {
+      setErrorMsg('Password and Confirm Password do not match.');
+      return;
+    }
+    if (!otpVerified) {
+      setErrorMsg('Please verify your mobile number with the 6-digit OTP before creating your account.');
       return;
     }
 
-    login({
-      email: loginEmail.trim(),
-      password: loginPassword,
-      role: loginRole
-    });
+    setSubmitting(true);
+    try {
+      const res = await apiService.registerCustomerAccount({
+        fullName: fullName.trim(),
+        mobile: cleanMobile,
+        email: email.trim().toLowerCase(),
+        password,
+        confirmPassword,
+        otp: otpInput.trim(),
+      });
+
+      hydrateAuthenticatedCustomer(res.customer);
+      resetSensitiveFields();
+      closeAuthModal();
+      openProfileModal();
+      showToast(`Welcome to ASTRO MILAAN, ${res.customer.fullName}! Complete your profile anytime.`, 'success');
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Registration failed. Please check your details and try again.');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
-  const handleSignupSubmit = (e: React.FormEvent) => {
+  const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setErrorMessage(null);
+    setErrorMsg(null);
+    setInfoMsg(null);
 
-    if (!fullName.trim()) {
-      setErrorMessage('Please enter your full legal name.');
+    if (!loginIdentifier.trim()) {
+      setErrorMsg('Please enter your registered mobile number or email address.');
       return;
     }
-    if (!signupEmail.trim() || !validateEmail(signupEmail)) {
-      setErrorMessage('Please provide a valid email format (e.g., name@domain.com).');
-      return;
-    }
-    if (!signupPhone.trim() || signupPhone.trim().length < 8) {
-      setErrorMessage('Please enter a valid mobile number with at least 8 digits.');
-      return;
-    }
-    if (!signupPassword || signupPassword.length < 6) {
-      setErrorMessage('Password must contain at least 6 characters.');
+    if (!password) {
+      setErrorMsg('Please enter your password.');
       return;
     }
 
-    signup({
-      fullName: fullName.trim(),
-      email: signupEmail.trim(),
-      phone: signupPhone.trim(),
-      city: signupCity.trim() || 'Mumbai, Maharashtra',
-      password: signupPassword,
-      role: signupRole
-    });
+    setSubmitting(true);
+    try {
+      const res = await apiService.loginCustomerAccount(loginIdentifier.trim(), password);
+      hydrateAuthenticatedCustomer(res.customer);
+      resetSensitiveFields();
+      closeAuthModal();
+      showToast(`Welcome back, ${res.customer.fullName}!`, 'success');
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Invalid mobile/email or password.');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
-  const DEV_DEMO_TEST_ACCOUNTS = [
-    { label: 'Customer A', balance: '₹0', email: 'customer.a@astromilaan.dev', note: 'Zero balance' },
-    { label: 'Customer B', balance: '₹25', email: 'customer.b@astromilaan.dev', note: 'Low / ₹25 match' },
-    { label: 'Customer C', balance: '₹55', email: 'customer.c@astromilaan.dev', note: '₹55 test case' },
-    { label: 'Customer D', balance: '₹100', email: 'customer.d@astromilaan.dev', note: '₹100 all modes' },
-    { label: 'Customer E', balance: '₹1,000', email: 'customer.e@astromilaan.dev', note: 'High balance' },
-  ];
-
-  const handleQuickDemoCustomerLogin = (email: string) => {
-    setErrorMessage(null);
-    login({
-      email,
-      password: 'AstroDemo@2026',
-      role: 'member',
-    });
-  };
-
-  const handleQuickDemoLogin = (role: UserRole) => {
-    setErrorMessage(null);
-    if (role === 'astrologer') {
-      login({
-        email: 'acharya.vidyadhar@astro.example',
-        password: 'jyotish123',
-        role: 'astrologer'
-      });
-    } else if (role === 'admin') {
-      login({
-        email: 'admin@platform.com',
-        password: 'Admin@SecurePass2026!',
-        role: 'admin'
-      });
-    } else {
-      login({
-        email: 'customer.c@astromilaan.dev',
-        password: 'AstroDemo@2026',
-        role: 'member'
-      });
-    }
-  };
+  const formattedCountdown = `${Math.floor(otpSecondsLeft / 60)}:${String(otpSecondsLeft % 60).padStart(2, '0')}`;
 
   return (
     <div
-      className="fixed inset-0 z-50 overflow-y-auto bg-neutral-900/60 backdrop-blur-xs flex items-center justify-center p-4 sm:p-6 animate-in fade-in duration-200"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-3 sm:p-4 animate-in fade-in duration-150"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="customer-auth-modal-title"
+      data-testid="customer-auth-modal"
       onClick={closeAuthModal}
     >
-      <div 
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="customer-auth-modal-title"
-        className={`rounded-2xl max-w-md w-full border shadow-2xl overflow-hidden relative ${
-          isAstrology
-            ? 'bg-[#FFFDF9] border-[#D99B26]'
-            : 'bg-white border-neutral-200'
-        }`}
-        onClick={e => e.stopPropagation()}
+      <div
+        className="w-full max-w-md max-h-[92vh] overflow-y-auto overscroll-contain rounded-2xl border border-[#E8D4A2] bg-[#FFFDF7] shadow-2xl animate-in zoom-in-95 duration-200"
+        onClick={(e) => e.stopPropagation()}
       >
-        {/* Modal Header */}
-        <div
-          className={`px-6 py-5 border-b flex items-center justify-between ${
-            isAstrology
-              ? 'border-[#E6CFA0] bg-[#FAF6EE]'
-              : 'border-neutral-200 bg-neutral-50'
-          }`}
-        >
-          <div>
-            <div className="flex items-center gap-2">
-              <span
-                className={`text-[11px] font-semibold uppercase tracking-wider ${
-                  isAstrology ? 'text-[#85420E]' : 'text-[#BB0647]'
-                }`}
+        {/* Modal Header — ASTRO MILAAN Customer-Only Branding */}
+        <div className="sticky top-0 z-10 px-5 sm:px-6 pt-5 pb-4 bg-gradient-to-r from-[#FFF6DF] via-[#FFF9EC] to-[#FFF6DF] border-b border-[#E8D4A2]">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <span className="inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-[#FFE8A3] text-[#6B2B12] border border-[#E8C067]">
+                ASTRO MILAAN · Customer Account
+              </span>
+              <h2
+                id="customer-auth-modal-title"
+                className="text-lg sm:text-xl font-bold text-[#3B180A] mt-1.5"
               >
-                {isAstrology ? 'Astrology Customer Authentication' : 'Customer Authentication'}
-              </span>
-              <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-bold">
-                DEMO SYSTEM
-              </span>
+                {mode === 'login' ? 'Customer Login' : 'Create Customer Account'}
+              </h2>
+              <p className="text-xs text-[#6B4A35] mt-0.5">
+                {mode === 'login'
+                  ? 'Sign in with your mobile number or email to access your profile & consultations.'
+                  : 'Register with verified mobile OTP without leaving this page.'}
+              </p>
             </div>
-            <h3
-              id="customer-auth-modal-title"
-              className="font-serif text-xl font-medium text-neutral-900 mt-0.5"
+            <button
+              type="button"
+              onClick={closeAuthModal}
+              aria-label="Close customer authentication popup"
+              className="w-8 h-8 rounded-full border border-[#E8D4A2] bg-white hover:bg-[#FFF6DF] text-[#6B2B12] flex items-center justify-center text-base font-bold transition-colors cursor-pointer shrink-0"
             >
-              {mode === 'login' ? 'Welcome Back' : 'Create Customer Account'}
-            </h3>
+              ×
+            </button>
           </div>
 
-          <button
-            onClick={closeAuthModal}
-            className="text-neutral-400 hover:text-neutral-700 p-1.5 rounded-md hover:bg-neutral-100 transition-colors cursor-pointer"
-            aria-label="Close Authentication Modal"
-          >
-            <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
-            </svg>
-          </button>
-        </div>
-
-        {/* Tab Toggle: Sign In vs Sign Up */}
-        <div
-          className={`flex border-b text-xs font-medium ${
-            isAstrology
-              ? 'border-[#E6CFA0] bg-[#FAF0D7]/50'
-              : 'border-neutral-200 bg-neutral-100/60'
-          }`}
-        >
-          <button
-            type="button"
-            onClick={() => {
-              setMode('login');
-              setErrorMessage(null);
-            }}
-            className={`flex-1 py-3 text-center transition-colors cursor-pointer ${
-              mode === 'login'
-                ? isAstrology
-                  ? 'bg-[#FFFDF9] text-[#85420E] font-bold border-b-2 border-[#85420E]'
-                  : 'bg-white text-[#BB0647] font-semibold border-b-2 border-[#BB0647]'
-                : 'text-neutral-600 hover:text-neutral-900'
-            }`}
-          >
-            Sign In
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setMode('signup');
-              setErrorMessage(null);
-            }}
-            className={`flex-1 py-3 text-center transition-colors cursor-pointer ${
-              mode === 'signup'
-                ? isAstrology
-                  ? 'bg-[#FFFDF9] text-[#85420E] font-bold border-b-2 border-[#85420E]'
-                  : 'bg-white text-[#BB0647] font-semibold border-b-2 border-[#BB0647]'
-                : 'text-neutral-600 hover:text-neutral-900'
-            }`}
-          >
-            Create New Account
-          </button>
-        </div>
-
-        <div className="p-6 space-y-5">
-          {/* Error Message Alert */}
-          {errorMessage && (
-            <div
-              className={`p-3 rounded-lg border text-xs flex items-start gap-2 ${
-                isAstrology
-                  ? 'bg-[#FFF6DF] border-[#D99B26] text-[#5C3008]'
-                  : 'bg-rose-50 border-rose-200 text-rose-800'
+          {/* Login / Sign Up Mode Tabs */}
+          <div className="mt-4 grid grid-cols-2 p-1 rounded-xl bg-[#F3E5C3]/70 border border-[#E8D4A2]">
+            <button
+              type="button"
+              onClick={() => switchMode('login')}
+              data-testid="auth-tab-login"
+              className={`py-2 text-xs font-bold rounded-lg transition-all cursor-pointer ${
+                mode === 'login'
+                  ? 'bg-[#6B2B12] text-[#FFFDF7] shadow-xs'
+                  : 'text-[#6B2B12] hover:bg-[#FFFDF7]/60'
               }`}
             >
-              <span className="font-bold">⚠️</span>
-              <span>{errorMessage}</span>
+              Login
+            </button>
+            <button
+              type="button"
+              onClick={() => switchMode('signup')}
+              data-testid="auth-tab-signup"
+              className={`py-2 text-xs font-bold rounded-lg transition-all cursor-pointer ${
+                mode === 'signup'
+                  ? 'bg-[#6B2B12] text-[#FFFDF7] shadow-xs'
+                  : 'text-[#6B2B12] hover:bg-[#FFFDF7]/60'
+              }`}
+            >
+              Sign Up
+            </button>
+          </div>
+        </div>
+
+        {/* Body */}
+        <div className="px-5 sm:px-6 py-5">
+          {errorMsg && (
+            <div
+              role="alert"
+              data-testid="auth-error-banner"
+              className="mb-4 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-medium text-red-800"
+            >
+              {errorMsg}
             </div>
           )}
 
-          {/* Quick Demo Role & Wallet Test Logins */}
-          <div className="space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] font-semibold text-neutral-500 uppercase tracking-wider">
-                Dev / Demo Customer Wallets (Single-Click)
-              </span>
-              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-[#FFF6DF] border border-[#E6CFA0] text-[#6B2B12]">
-                DEV TEST ONLY
-              </span>
-            </div>
-
-            <div className="grid grid-cols-3 sm:grid-cols-5 gap-1.5 text-xs">
-              {DEV_DEMO_TEST_ACCOUNTS.map((acct) => (
-                <button
-                  key={acct.email}
-                  type="button"
-                  onClick={() => handleQuickDemoCustomerLogin(acct.email)}
-                  className="px-2 py-2 rounded-lg border border-[#E6CFA0] bg-[#FFFDF7] hover:bg-[#FFF6DF] hover:border-[#6B2B12] text-[#6B2B12] transition-colors cursor-pointer text-center flex flex-col items-center justify-center"
-                  title={`${acct.label} (${acct.balance}) — ${acct.note}`}
-                >
-                  <span className="text-[10px] font-semibold text-[#7A5B47] leading-tight">
-                    {acct.label}
-                  </span>
-                  <span className="text-xs font-extrabold text-[#6B2B12] tabular-nums mt-0.5">
-                    {acct.balance}
-                  </span>
-                </button>
-              ))}
-            </div>
-
-            <div className="grid grid-cols-2 gap-2 text-xs">
-              <button
-                type="button"
-                onClick={() => handleQuickDemoLogin('member')}
-                className={`p-2 rounded-lg border font-medium text-center transition-colors cursor-pointer ${
-                  isAstrology
-                    ? 'border-[#D99B26] bg-[#FFF6DF] hover:bg-[#FFE5A3]/70 text-[#85420E]'
-                    : 'border-rose-200 bg-rose-50/50 hover:bg-rose-100/70 text-[#BB0647]'
-                }`}
-                title="Log in as Demo Customer C (₹55 wallet)"
-              >
-                👤 {isAstrology ? 'Demo Customer (₹55)' : 'Member'}
-              </button>
-              <button
-                type="button"
-                onClick={() => handleQuickDemoLogin('astrologer')}
-                className="p-2 rounded-lg border border-amber-200 bg-amber-50/60 hover:bg-amber-100/80 text-[#85420E] font-medium text-center transition-colors cursor-pointer"
-                title="Log in as demo Astrologer Acharya Vidyadhar"
-              >
-                🪐 Astrologer
-              </button>
-            </div>
-          </div>
-
-          <div className="relative flex items-center justify-center">
-            <span className="absolute inset-x-0 h-px bg-neutral-200" />
-            <span
-              className={`relative px-3 text-[10px] font-semibold uppercase tracking-wider text-neutral-400 ${
-                isAstrology ? 'bg-[#FFFDF9]' : 'bg-white'
-              }`}
+          {infoMsg && (
+            <div
+              role="status"
+              data-testid="auth-info-banner"
+              className="mb-4 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-medium text-emerald-800"
             >
-              Or Custom Credentials
-            </span>
-          </div>
+              {infoMsg}
+            </div>
+          )}
 
-          {/* LOGIN FORM */}
           {mode === 'login' ? (
-            <form onSubmit={handleLoginSubmit} className="space-y-4 text-xs">
-              <div className="space-y-1">
-                <label className="block font-semibold text-neutral-800">
-                  Email Address <span className={isAstrology ? 'text-[#85420E]' : 'text-rose-500'}>*</span>
-                </label>
-                <input
-                  type="email"
-                  value={loginEmail}
-                  onChange={e => setLoginEmail(e.target.value)}
-                  placeholder="name@example.com"
-                  required
-                  className={`w-full px-3 py-2 rounded-lg border border-neutral-300 text-neutral-900 focus:outline-hidden ${
-                    isAstrology ? 'focus:border-[#85420E]' : 'focus:border-[#BB0647]'
-                  }`}
-                />
-              </div>
-
-              <div className="space-y-1">
-                <label className="block font-semibold text-neutral-800">
-                  Password <span className={isAstrology ? 'text-[#85420E]' : 'text-rose-500'}>*</span>
-                </label>
-                <input
-                  type="password"
-                  value={loginPassword}
-                  onChange={e => setLoginPassword(e.target.value)}
-                  placeholder="••••••••"
-                  required
-                  className={`w-full px-3 py-2 rounded-lg border border-neutral-300 text-neutral-900 focus:outline-hidden ${
-                    isAstrology ? 'focus:border-[#85420E]' : 'focus:border-[#BB0647]'
-                  }`}
-                />
-              </div>
-
-              <div className="space-y-1">
-                <label className="block font-semibold text-neutral-800">
-                  Session Role
-                </label>
-                <select
-                  value={loginRole}
-                  onChange={e => setLoginRole(e.target.value as UserRole)}
-                  className={`w-full px-3 py-2 rounded-lg border border-neutral-300 text-neutral-800 focus:outline-hidden ${
-                    isAstrology ? 'focus:border-[#85420E]' : 'focus:border-[#BB0647]'
-                  }`}
+            <form onSubmit={handleLoginSubmit} className="space-y-4" noValidate>
+              <div>
+                <label
+                  htmlFor="customer-login-identifier"
+                  className="block text-xs font-bold text-[#4A2512] mb-1"
                 >
-                  <option value="member">Standard Member (Matrimonial + Astrology client)</option>
-                  <option value="astrologer">Practicing Astrologer (Unlocks Astrologer Workspace)</option>
-                </select>
+                  Mobile Number or Email
+                </label>
+                <input
+                  id="customer-login-identifier"
+                  type="text"
+                  autoComplete="username"
+                  required
+                  value={loginIdentifier}
+                  onChange={(e) => setLoginIdentifier(e.target.value)}
+                  placeholder="9876543210 or you@example.com"
+                  className="w-full rounded-xl border border-[#DFC48C] bg-white px-3.5 py-2.5 text-sm text-[#29252A] placeholder:text-neutral-400 focus:border-[#85420E] focus:outline-none focus:ring-2 focus:ring-[#FFC43D]/40"
+                />
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label
+                    htmlFor="customer-login-password"
+                    className="block text-xs font-bold text-[#4A2512]"
+                  >
+                    Password
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setShowForgotNotice((prev) => !prev)}
+                    data-testid="forgot-password-trigger"
+                    className="text-[11px] font-semibold text-[#85420E] hover:text-[#6B2B12] hover:underline cursor-pointer"
+                  >
+                    Forgot Password?
+                  </button>
+                </div>
+                <div className="relative">
+                  <input
+                    id="customer-login-password"
+                    type={showPassword ? 'text' : 'password'}
+                    autoComplete="current-password"
+                    required
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Enter your password"
+                    className="w-full rounded-xl border border-[#DFC48C] bg-white px-3.5 py-2.5 pr-14 text-sm text-[#29252A] placeholder:text-neutral-400 focus:border-[#85420E] focus:outline-none focus:ring-2 focus:ring-[#FFC43D]/40"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-bold text-[#85420E] hover:text-[#6B2B12] cursor-pointer"
+                  >
+                    {showPassword ? 'Hide' : 'Show'}
+                  </button>
+                </div>
+
+                {showForgotNotice && (
+                  <div
+                    data-testid="forgot-password-notice"
+                    className="mt-2 rounded-xl border border-[#E8C067] bg-[#FFF6DF] px-3 py-2 text-[11px] text-[#5C3008]"
+                  >
+                    <strong>Forgot Password:</strong> Self-service password reset via verified mobile/email OTP will be enabled in the next milestone. Please contact Customer Care if you need immediate account access.
+                  </div>
+                )}
               </div>
 
               <button
                 type="submit"
-                className={`w-full py-3 rounded-lg font-bold text-xs tracking-wide transition-colors cursor-pointer text-center shadow-xs ${
-                  isAstrology
-                    ? 'bg-[#FFC43D] hover:bg-[#eab233] text-[#29252A]'
-                    : 'bg-[#E90058] hover:bg-[#BB0647] text-white'
-                }`}
+                disabled={submitting}
+                data-testid="customer-login-submit"
+                className="w-full py-3 rounded-xl bg-[#6B2B12] hover:bg-[#54200C] disabled:opacity-60 text-[#FFFDF7] font-bold text-sm tracking-wide shadow-md transition-colors cursor-pointer"
               >
-                Sign In to Your Account →
+                {submitting ? 'Signing In...' : 'LOGIN'}
               </button>
+
+              <p className="text-center text-xs text-[#6B4A35] pt-1">
+                Don&apos;t have an account?{' '}
+                <button
+                  type="button"
+                  onClick={() => switchMode('signup')}
+                  className="font-bold text-[#6B2B12] underline underline-offset-2 hover:text-[#85420E] cursor-pointer"
+                >
+                  Sign Up
+                </button>
+              </p>
             </form>
           ) : (
-            /* SIGN UP FORM */
-            <form onSubmit={handleSignupSubmit} className="space-y-3.5 text-xs">
-              <div className="space-y-1">
-                <label className="block font-semibold text-neutral-800">
-                  Full Name <span className={isAstrology ? 'text-[#85420E]' : 'text-rose-500'}>*</span>
+            <form onSubmit={handleSignupSubmit} className="space-y-3.5" noValidate>
+              {/* Full Name */}
+              <div>
+                <label
+                  htmlFor="customer-signup-name"
+                  className="block text-xs font-bold text-[#4A2512] mb-1"
+                >
+                  Full Name
                 </label>
                 <input
+                  id="customer-signup-name"
                   type="text"
-                  value={fullName}
-                  onChange={e => setFullName(e.target.value)}
-                  placeholder="e.g. Maya Sharma"
+                  autoComplete="name"
                   required
-                  className={`w-full px-3 py-2 rounded-lg border border-neutral-300 text-neutral-900 focus:outline-hidden ${
-                    isAstrology ? 'focus:border-[#85420E]' : 'focus:border-[#BB0647]'
-                  }`}
+                  value={fullName}
+                  onChange={(e) => setFullName(e.target.value)}
+                  placeholder="Enter your full name"
+                  className="w-full rounded-xl border border-[#DFC48C] bg-white px-3.5 py-2.5 text-sm text-[#29252A] placeholder:text-neutral-400 focus:border-[#85420E] focus:outline-none focus:ring-2 focus:ring-[#FFC43D]/40"
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
-                <div className="space-y-1">
-                  <label className="block font-semibold text-neutral-800">
-                    Email <span className={isAstrology ? 'text-[#85420E]' : 'text-rose-500'}>*</span>
-                  </label>
-                  <input
-                    type="email"
-                    value={signupEmail}
-                    onChange={e => setSignupEmail(e.target.value)}
-                    placeholder="maya@example.com"
-                    required
-                    className={`w-full px-3 py-2 rounded-lg border border-neutral-300 text-neutral-900 focus:outline-hidden ${
-                      isAstrology ? 'focus:border-[#85420E]' : 'focus:border-[#BB0647]'
-                    }`}
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="block font-semibold text-neutral-800">
-                    Phone <span className={isAstrology ? 'text-[#85420E]' : 'text-rose-500'}>*</span>
-                  </label>
-                  <input
-                    type="tel"
-                    value={signupPhone}
-                    onChange={e => setSignupPhone(e.target.value)}
-                    placeholder="+91 98765 43210"
-                    required
-                    className={`w-full px-3 py-2 rounded-lg border border-neutral-300 text-neutral-900 focus:outline-hidden ${
-                      isAstrology ? 'focus:border-[#85420E]' : 'focus:border-[#BB0647]'
-                    }`}
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div className="space-y-1">
-                  <label className="block font-semibold text-neutral-800">
-                    City, State
-                  </label>
-                  <input
-                    type="text"
-                    value={signupCity}
-                    onChange={e => setSignupCity(e.target.value)}
-                    placeholder="e.g. Pune, Maharashtra"
-                    className={`w-full px-3 py-2 rounded-lg border border-neutral-300 text-neutral-900 focus:outline-hidden ${
-                      isAstrology ? 'focus:border-[#85420E]' : 'focus:border-[#BB0647]'
-                    }`}
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="block font-semibold text-neutral-800">
-                    Account Type
-                  </label>
-                  <select
-                    value={signupRole}
-                    onChange={e => setSignupRole(e.target.value as UserRole)}
-                    className="w-full px-3 py-2 rounded-lg border border-neutral-300 text-neutral-800 focus:outline-hidden"
+              {/* Mobile Number + Generate Dev OTP */}
+              <div>
+                <label
+                  htmlFor="customer-signup-mobile"
+                  className="block text-xs font-bold text-[#4A2512] mb-1"
+                >
+                  Mobile Number
+                </label>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <div className="flex flex-1 min-w-0">
+                    <span className="inline-flex items-center px-3 rounded-l-xl border border-r-0 border-[#DFC48C] bg-[#FFF6DF] text-xs font-bold text-[#6B2B12]">
+                      +91
+                    </span>
+                    <input
+                      id="customer-signup-mobile"
+                      type="tel"
+                      inputMode="numeric"
+                      autoComplete="tel-national"
+                      required
+                      maxLength={10}
+                      value={mobile}
+                      onChange={(e) => handleMobileChange(e.target.value)}
+                      placeholder="10-digit mobile"
+                      className="w-full min-w-0 rounded-r-xl border border-[#DFC48C] bg-white px-3 py-2.5 text-sm text-[#29252A] placeholder:text-neutral-400 focus:border-[#85420E] focus:outline-none focus:ring-2 focus:ring-[#FFC43D]/40"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleSendOtp}
+                    disabled={otpSending || otpVerified}
+                    data-testid="send-dev-otp-btn"
+                    className="px-3.5 py-2.5 rounded-xl bg-[#FFC43D] hover:bg-[#ebb12e] disabled:opacity-60 text-[#3B180A] border border-[#D99B26] text-xs font-bold whitespace-nowrap transition-colors cursor-pointer"
                   >
-                    <option value="member">Member</option>
-                    <option value="astrologer">Astrologer</option>
-                  </select>
+                    {otpVerified
+                      ? 'Verified ✓'
+                      : otpSending
+                        ? 'Sending...'
+                        : devOtpDisplay
+                          ? 'Resend OTP'
+                          : 'Generate Dev OTP'}
+                  </button>
                 </div>
               </div>
 
-              <div className="space-y-1">
-                <label className="block font-semibold text-neutral-800">
-                  Create Password <span className={isAstrology ? 'text-[#85420E]' : 'text-rose-500'}>*</span>
+              {/* Development OTP Display (Testing Only) & Verification Box */}
+              {(devOtpDisplay || otpVerified || otpInput) && (
+                <div className="rounded-xl border border-[#E8C067] bg-[#FFF8E6] p-3 space-y-2.5">
+                  {devOtpDisplay && !otpVerified && (
+                    <div
+                      data-testid="dev-otp-box"
+                      className="flex items-center justify-between gap-2 rounded-lg border border-amber-300 bg-white px-3 py-2"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-[10px] font-bold uppercase tracking-wider text-[#85420E]">
+                          Development OTP (Testing Only)
+                        </p>
+                        <p
+                          data-testid="dev-otp-code"
+                          className="font-mono text-base font-extrabold tracking-[0.25em] text-[#3B180A]"
+                        >
+                          {devOtpDisplay}
+                        </p>
+                        <p className="text-[10px] text-[#6B4A35]">
+                          Expires in {formattedCountdown} · Single-use
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setOtpInput(devOtpDisplay)}
+                        data-testid="fill-dev-otp-btn"
+                        className="px-2.5 py-1.5 rounded-lg border border-[#D99B26] bg-[#FFF6DF] hover:bg-[#FFE8A3] text-[11px] font-bold text-[#6B2B12] shrink-0 cursor-pointer"
+                      >
+                        Fill OTP
+                      </button>
+                    </div>
+                  )}
+
+                  {otpVerified ? (
+                    <div
+                      data-testid="otp-verified-badge"
+                      className="flex items-center gap-2 text-xs font-bold text-emerald-700"
+                    >
+                      <span>✓</span>
+                      <span>Mobile number +91 {cleanMobile} verified</span>
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-2">
+                      <input
+                        id="customer-signup-otp"
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={6}
+                        value={otpInput}
+                        onChange={(e) => setOtpInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                        placeholder="Enter 6-digit OTP"
+                        aria-label="6-digit Mobile OTP"
+                        data-testid="otp-code-input"
+                        className="flex-1 min-w-0 rounded-lg border border-[#DFC48C] bg-white px-3 py-2 text-sm font-mono tracking-widest text-[#29252A] focus:border-[#85420E] focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleVerifyOtp}
+                        disabled={otpVerifying || otpInput.length !== 6}
+                        data-testid="verify-otp-btn"
+                        className="px-3.5 py-2 rounded-lg bg-[#6B2B12] hover:bg-[#54200C] disabled:opacity-50 text-white text-xs font-bold whitespace-nowrap cursor-pointer"
+                      >
+                        {otpVerifying ? 'Verifying...' : 'Verify OTP'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Email Address */}
+              <div>
+                <label
+                  htmlFor="customer-signup-email"
+                  className="block text-xs font-bold text-[#4A2512] mb-1"
+                >
+                  Email Address
                 </label>
                 <input
-                  type="password"
-                  value={signupPassword}
-                  onChange={e => setSignupPassword(e.target.value)}
-                  placeholder="At least 6 characters"
+                  id="customer-signup-email"
+                  type="email"
+                  autoComplete="email"
                   required
-                  className={`w-full px-3 py-2 rounded-lg border border-neutral-300 text-neutral-900 focus:outline-hidden ${
-                    isAstrology ? 'focus:border-[#85420E]' : 'focus:border-[#BB0647]'
-                  }`}
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="you@example.com"
+                  className="w-full rounded-xl border border-[#DFC48C] bg-white px-3.5 py-2.5 text-sm text-[#29252A] placeholder:text-neutral-400 focus:border-[#85420E] focus:outline-none focus:ring-2 focus:ring-[#FFC43D]/40"
                 />
+              </div>
+
+              {/* Password + Strength Meter */}
+              <div>
+                <label
+                  htmlFor="customer-signup-password"
+                  className="block text-xs font-bold text-[#4A2512] mb-1"
+                >
+                  Password
+                </label>
+                <div className="relative">
+                  <input
+                    id="customer-signup-password"
+                    type={showPassword ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    required
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Min 8 chars, uppercase, number & symbol"
+                    className="w-full rounded-xl border border-[#DFC48C] bg-white px-3.5 py-2.5 pr-14 text-sm text-[#29252A] placeholder:text-neutral-400 focus:border-[#85420E] focus:outline-none focus:ring-2 focus:ring-[#FFC43D]/40"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-bold text-[#85420E] hover:text-[#6B2B12] cursor-pointer"
+                  >
+                    {showPassword ? 'Hide' : 'Show'}
+                  </button>
+                </div>
+
+                {password.length > 0 && (
+                  <div className="mt-2 space-y-1.5">
+                    <div className="flex items-center gap-1.5">
+                      {[1, 2, 3, 4].map((bar) => (
+                        <span
+                          key={bar}
+                          className={`h-1.5 flex-1 rounded-full transition-colors ${
+                            strength.score >= bar
+                              ? strength.score <= 2
+                                ? 'bg-amber-500'
+                                : 'bg-emerald-600'
+                              : 'bg-[#EADAC0]'
+                          }`}
+                        />
+                      ))}
+                      <span className="text-[10px] font-bold text-[#6B4A35] w-11 text-right">
+                        {strength.label}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[10px]">
+                      <span className={strength.hasMinLen ? 'text-emerald-700 font-semibold' : 'text-neutral-500'}>
+                        {strength.hasMinLen ? '✓' : '○'} 8+ chars
+                      </span>
+                      <span className={strength.hasUpper ? 'text-emerald-700 font-semibold' : 'text-neutral-500'}>
+                        {strength.hasUpper ? '✓' : '○'} Uppercase
+                      </span>
+                      <span className={strength.hasLower ? 'text-emerald-700 font-semibold' : 'text-neutral-500'}>
+                        {strength.hasLower ? '✓' : '○'} Lowercase
+                      </span>
+                      <span className={strength.hasNumber ? 'text-emerald-700 font-semibold' : 'text-neutral-500'}>
+                        {strength.hasNumber ? '✓' : '○'} Number
+                      </span>
+                      <span className={strength.hasSpecial ? 'text-emerald-700 font-semibold' : 'text-neutral-500'}>
+                        {strength.hasSpecial ? '✓' : '○'} Special
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Confirm Password */}
+              <div>
+                <label
+                  htmlFor="customer-signup-confirm"
+                  className="block text-xs font-bold text-[#4A2512] mb-1"
+                >
+                  Confirm Password
+                </label>
+                <div className="relative">
+                  <input
+                    id="customer-signup-confirm"
+                    type={showConfirmPassword ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    required
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    placeholder="Re-enter your password"
+                    className="w-full rounded-xl border border-[#DFC48C] bg-white px-3.5 py-2.5 pr-14 text-sm text-[#29252A] placeholder:text-neutral-400 focus:border-[#85420E] focus:outline-none focus:ring-2 focus:ring-[#FFC43D]/40"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowConfirmPassword((prev) => !prev)}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-bold text-[#85420E] hover:text-[#6B2B12] cursor-pointer"
+                  >
+                    {showConfirmPassword ? 'Hide' : 'Show'}
+                  </button>
+                </div>
+                {confirmPassword.length > 0 && confirmPassword !== password && (
+                  <p className="mt-1 text-[11px] font-medium text-red-600">
+                    Passwords do not match.
+                  </p>
+                )}
               </div>
 
               <button
                 type="submit"
-                className={`w-full py-3 rounded-lg font-bold text-xs tracking-wide transition-colors cursor-pointer text-center shadow-xs ${
-                  isAstrology
-                    ? 'bg-[#FFC43D] hover:bg-[#eab233] text-[#29252A]'
-                    : 'bg-[#E90058] hover:bg-[#BB0647] text-white'
-                }`}
+                disabled={submitting}
+                data-testid="customer-signup-submit"
+                className="w-full py-3 rounded-xl bg-[#6B2B12] hover:bg-[#54200C] disabled:opacity-60 text-[#FFFDF7] font-bold text-sm tracking-wide shadow-md transition-colors cursor-pointer"
               >
-                Register Demo Account →
+                {submitting ? 'Creating Account...' : 'CREATE ACCOUNT'}
               </button>
+
+              <p className="text-center text-xs text-[#6B4A35] pt-0.5">
+                Already have an account?{' '}
+                <button
+                  type="button"
+                  onClick={() => switchMode('login')}
+                  className="font-bold text-[#6B2B12] underline underline-offset-2 hover:text-[#85420E] cursor-pointer"
+                >
+                  Login
+                </button>
+              </p>
             </form>
           )}
-
-          {/* Safety & Demo Assurance Note */}
-          <p className="text-[10px] text-neutral-500 text-center leading-relaxed">
-            ✦ Demo environment simulation: No real passwords or credit details are transferred to external databases.
-          </p>
         </div>
       </div>
     </div>

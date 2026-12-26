@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { Router, Request, Response } from 'express';
-import { INITIAL_ASTROLOGERS } from '../../src/data/mockData';
+import { INITIAL_ASTROLOGERS, INITIAL_PRODUCTS } from '../../src/data/mockData';
 import type {
   AstrologerFullProfileResponse,
   AstrologerRatingBreakdown,
@@ -9,9 +9,19 @@ import type {
 } from '../../src/types';
 import {
   hashPassword,
+  isHttpsRequest,
+  verifyPassword,
   type CustomerAuthStore,
 } from '../auth/customerAuth';
-import type { IAstrologer, ICustomerUser } from '../db/models';
+import type { AuthenticatedAdminRequest, AdminUserRecord } from '../auth/adminAuth';
+import type {
+  IAstrologer,
+  IConsultation,
+  ICustomerOtp,
+  ICustomerUser,
+  IOrder,
+  IWalletTransaction,
+} from '../db/models';
 import {
   acquireInMemoryInitiationLock,
   DEFAULT_BILLING_POLICY_DOC,
@@ -22,7 +32,17 @@ import {
   resolveAstrologerModeAvailability,
   type WalletEligibilityRepository,
 } from '../services/walletEligibilityService';
+import {
+  normalizeIndianMobile,
+  type CustomerAccountStore,
+  type CustomerListQuery,
+  type CustomerStatsSummary,
+} from '../services/customerAccountService';
+import type { CustomerPortalStore } from '../services/customerAccountPortalService';
+import { SlidingWindowRateLimiter } from '../services/rateLimitService';
 import { createWalletConsultationRouter } from '../routes/walletConsultationRoutes';
+import { createCustomerAccountRouter } from '../routes/customerAccountRoutes';
+import { createAdminCustomerRouter } from '../routes/adminCustomerRoutes';
 
 /**
  * DEVELOPMENT-ONLY DEMO SANDBOX
@@ -252,6 +272,9 @@ export interface DevDemoSandboxContext {
   customers: Map<string, ICustomerUser>;
   astrologers: Map<string, IAstrologer>;
   sessions: Map<string, { customerId: string; expiresAt: string }>;
+  consultationsMap: Map<string, IConsultation>;
+  ordersMap: Map<string, IOrder>;
+  walletTransactionsMap: Map<string, IWalletTransaction>;
   activeConsultationCustomerIds: Set<string>;
 }
 
@@ -272,9 +295,167 @@ export function createDevDemoSandbox(options: { lockDelayMs?: number } = {}): De
   }
 
   const sessions = new Map<string, { customerId: string; expiresAt: string }>();
+  const otps = new Map<string, ICustomerOtp>();
   const activeConsultationCustomerIds = new Set<string>();
+  const sandboxRateLimiter = new SlidingWindowRateLimiter();
 
-  const authStore: CustomerAuthStore = {
+  // Seed a development-only Super Admin in the isolated sandbox so Admin Customer Management works
+  // locally even when MongoDB Atlas IP allowlisting is pending.
+  const devAdminPassword = process.env.DEV_ADMIN_PASSWORD?.trim() || 'Admin@SecurePass2026!';
+  const devAdminHash = hashPassword(devAdminPassword);
+  const devAdmins = new Map<string, AdminUserRecord>();
+  const devAdminId = 'dev_admin_01';
+  devAdmins.set(devAdminId, {
+    id: devAdminId,
+    email: 'admin@platform.com',
+    name: 'Platform Super Admin (Dev Sandbox)',
+    password_hash: devAdminHash.hash,
+    salt: devAdminHash.salt,
+    role: 'super_admin',
+    status: 'active',
+    created_at: new Date().toISOString(),
+    last_login_at: null,
+  });
+  const devAdminSessions = new Map<string, { adminId: string; expiresAt: string }>();
+
+  const customerAccountStore: CustomerAccountStore = {
+    async findCustomerById(id: string) {
+      return customers.get(id) || null;
+    },
+    async findCustomerByEmail(email: string) {
+      const normalized = email.trim().toLowerCase();
+      for (const c of customers.values()) {
+        if (c.email.toLowerCase() === normalized) return c;
+      }
+      return null;
+    },
+    async findCustomerByMobile(mobile: string) {
+      const normalized = normalizeIndianMobile(mobile);
+      if (!normalized) return null;
+      for (const c of customers.values()) {
+        const cMob = normalizeIndianMobile(c.mobile || c.phone);
+        if (cMob === normalized) return c;
+      }
+      return null;
+    },
+    async createCustomer(doc: ICustomerUser) {
+      // Enforce unique mobile & email atomically in sandbox just like MongoDB unique indexes
+      for (const existing of customers.values()) {
+        if (existing.email.toLowerCase() === doc.email.toLowerCase()) {
+          const dupErr: any = new Error('Duplicate email');
+          dupErr.code = 11000;
+          dupErr.keyPattern = { email: 1 };
+          throw dupErr;
+        }
+        const existingMob = normalizeIndianMobile(existing.mobile || existing.phone);
+        const docMob = normalizeIndianMobile(doc.mobile || doc.phone);
+        if (docMob && existingMob && existingMob === docMob) {
+          const dupErr: any = new Error('Duplicate mobile');
+          dupErr.code = 11000;
+          dupErr.keyPattern = { mobile: 1 };
+          throw dupErr;
+        }
+      }
+      customers.set(doc.id, { ...doc });
+      return { ...doc };
+    },
+    async updateCustomerLastLogin(id: string, isoTimestamp: string) {
+      const existing = customers.get(id);
+      if (existing) {
+        existing.last_login_at = isoTimestamp;
+        existing.updated_at = isoTimestamp;
+      }
+    },
+    async updateCustomerStatus(id: string, status: 'active' | 'suspended', updatedAt: string) {
+      const existing = customers.get(id);
+      if (!existing) return null;
+      existing.account_status = status;
+      existing.updated_at = updatedAt;
+      return { ...existing };
+    },
+    async listCustomers(query: CustomerListQuery) {
+      const page = Math.max(1, Math.floor(Number(query.page) || 1));
+      const limit = Math.max(1, Math.min(100, Math.floor(Number(query.limit) || 20)));
+      const searchLower = query.search?.trim().toLowerCase() || '';
+
+      let items = Array.from(customers.values()).filter((c) => {
+        const roleUpper = String(c.role || '').toUpperCase();
+        return roleUpper === 'CUSTOMER' || roleUpper === 'MEMBER';
+      });
+
+      if (searchLower) {
+        items = items.filter((c) => {
+          const hay = [
+            c.id,
+            c.full_name,
+            c.email,
+            c.mobile || '',
+            c.phone || '',
+            c.state || '',
+            c.birth_state || '',
+            c.city || '',
+            c.birth_city || '',
+          ]
+            .join(' ')
+            .toLowerCase();
+          return hay.includes(searchLower);
+        });
+      }
+
+      if (query.status && query.status !== 'all') {
+        const st = query.status.toLowerCase();
+        if (st === 'active') items = items.filter((c) => c.account_status === 'active');
+        if (st === 'inactive' || st === 'suspended') items = items.filter((c) => c.account_status === 'suspended');
+      }
+
+      if (query.registrationDate && /^\d{4}-\d{2}-\d{2}$/.test(query.registrationDate)) {
+        const dayPrefix = query.registrationDate;
+        items = items.filter((c) => (c.created_at || '').startsWith(dayPrefix));
+      } else {
+        if (query.dateFrom && /^\d{4}-\d{2}-\d{2}$/.test(query.dateFrom)) {
+          const fromIso = `${query.dateFrom}T00:00:00.000Z`;
+          items = items.filter((c) => (c.created_at || '') >= fromIso);
+        }
+        if (query.dateTo && /^\d{4}-\d{2}-\d{2}$/.test(query.dateTo)) {
+          const toIso = `${query.dateTo}T23:59:59.999Z`;
+          items = items.filter((c) => (c.created_at || '') <= toIso);
+        }
+      }
+
+      items.sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''));
+      const total = items.length;
+      const paged = items.slice((page - 1) * limit, page * limit);
+      return { items: paged, total, page, limit };
+    },
+    async getCustomerStats(): Promise<CustomerStatsSummary> {
+      const now = new Date();
+      const startOfTodayIso = new Date(
+        Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 0, 0, 0, 0)
+      ).toISOString();
+      const list = Array.from(customers.values()).filter((c) => {
+        const r = String(c.role || '').toUpperCase();
+        return r === 'CUSTOMER' || r === 'MEMBER';
+      });
+      const totalCustomers = list.length;
+      const todayRegistrations = list.filter((c) => (c.created_at || '') >= startOfTodayIso).length;
+      const profileCompleted = list.filter((c) => Boolean(c.profile_completed)).length;
+      const mobileVerified = list.filter((c) => Boolean(c.mobile_verified)).length;
+
+      return {
+        totalCustomers,
+        todayRegistrations,
+        profileCompleted,
+        profileIncomplete: Math.max(0, totalCustomers - profileCompleted),
+        mobileVerified,
+        mobileUnverified: Math.max(0, totalCustomers - mobileVerified),
+      };
+    },
+    async createSession(customerId: string) {
+      const token = `devdemo_${crypto.randomBytes(24).toString('hex')}`;
+      const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+      sessions.set(token, { customerId, expiresAt });
+      return { token, expiresAt };
+    },
     async findSessionByToken(token: string) {
       const s = sessions.get(token);
       if (!s) return null;
@@ -283,22 +464,148 @@ export function createDevDemoSandbox(options: { lockDelayMs?: number } = {}): De
     async deleteSessionByToken(token: string) {
       sessions.delete(token);
     },
-    async findCustomerById(customerId: string) {
-      return customers.get(customerId) || null;
-    },
-    async findCustomerByEmail(email: string) {
-      const normalized = email.trim().toLowerCase();
-      for (const c of customers.values()) {
-        if (c.email === normalized) return c;
+    async deleteAllSessionsForCustomer(customerId: string) {
+      for (const [tok, sess] of sessions.entries()) {
+        if (sess.customerId === customerId) {
+          sessions.delete(tok);
+        }
       }
-      return null;
     },
-    async createSession(customerId: string) {
-      const token = `devdemo_${crypto.randomBytes(24).toString('hex')}`;
-      const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
-      sessions.set(token, { customerId, expiresAt });
-      return { token, expiresAt };
+    async createOtpRecord(record: ICustomerOtp) {
+      otps.set(record.id, { ...record });
     },
+    async findLatestActiveOtp(mobile: string, purpose: string) {
+      let latest: ICustomerOtp | null = null;
+      for (const rec of otps.values()) {
+        if (rec.mobile === mobile && rec.purpose === purpose && !rec.consumed_at) {
+          if (!latest || rec.created_at_date.getTime() > latest.created_at_date.getTime()) {
+            latest = rec;
+          }
+        }
+      }
+      return latest ? { ...latest } : null;
+    },
+    async countRecentOtpSends(mobile: string, sinceDate: Date) {
+      let count = 0;
+      for (const rec of otps.values()) {
+        if (rec.mobile === mobile && rec.created_at_date.getTime() >= sinceDate.getTime()) {
+          count += 1;
+        }
+      }
+      return count;
+    },
+    async incrementOtpAttempts(otpId: string) {
+      const rec = otps.get(otpId);
+      if (!rec) return 5;
+      rec.attempts += 1;
+      return rec.attempts;
+    },
+    async markOtpConsumed(otpId: string, consumedAt: string) {
+      const rec = otps.get(otpId);
+      if (!rec || rec.consumed_at) return false;
+      rec.consumed_at = consumedAt;
+      return true;
+    },
+    async invalidateActiveOtpsForMobile(mobile: string, purpose: string, consumedAt: string) {
+      for (const rec of otps.values()) {
+        if (rec.mobile === mobile && rec.purpose === purpose && !rec.consumed_at) {
+          rec.consumed_at = consumedAt;
+        }
+      }
+    },
+  };
+
+  // Milestone B isolated dev-sandbox collections (never fabricate bookings/orders for new customers)
+  const consultationsMap = new Map<string, IConsultation>();
+  const ordersMap = new Map<string, IOrder>();
+  const walletTransactionsMap = new Map<string, IWalletTransaction>();
+
+  // Record opening seed ledger entries ONLY for pre-seeded demo presets with non-zero balance
+  for (const c of customers.values()) {
+    if (c.wallet_balance > 0) {
+      const txId = `txn_seed_${c.id}`;
+      walletTransactionsMap.set(txId, {
+        id: txId,
+        customer_id: c.id,
+        type: 'credit',
+        amount: c.wallet_balance,
+        description: 'Development test preset opening wallet balance',
+        status: 'completed',
+        reference_id: `SEED-${c.id.toUpperCase()}`,
+        created_at: c.created_at,
+      });
+    }
+  }
+
+  const customerPortalStore: CustomerPortalStore = {
+    async updateCustomerFields(customerId: string, patch: Partial<ICustomerUser>) {
+      const existing = customers.get(customerId);
+      if (!existing) return null;
+      const updated: ICustomerUser = { ...existing, ...patch };
+      customers.set(customerId, updated);
+      return { ...updated };
+    },
+    async listConsultationsForCustomer(customerId: string) {
+      return Array.from(consultationsMap.values())
+        .filter((c) => c.customer_id === customerId)
+        .sort((a, b) => b.created_at.localeCompare(a.created_at))
+        .map((c) => ({ ...c }));
+    },
+    async findConsultationForCustomer(customerId: string, consultationId: string) {
+      const found = consultationsMap.get(consultationId);
+      if (!found || found.customer_id !== customerId) return null;
+      return { ...found };
+    },
+    async createConsultationForCustomer(doc: IConsultation) {
+      consultationsMap.set(doc.id, { ...doc });
+      return { ...doc };
+    },
+    async findAstrologerSummaryById(astrologerId: string) {
+      const a = astrologers.get(astrologerId);
+      if (!a) return null;
+      return { id: a.id, name: a.name, photo_url: a.photo_url, title: a.title };
+    },
+    async listOrdersForCustomer(customerId: string) {
+      return Array.from(ordersMap.values())
+        .filter((o) => o.customer_id === customerId)
+        .sort((a, b) => b.created_at.localeCompare(a.created_at))
+        .map((o) => ({ ...o }));
+    },
+    async findOrderForCustomer(customerId: string, orderId: string) {
+      const found = ordersMap.get(orderId);
+      if (!found || found.customer_id !== customerId) return null;
+      return { ...found };
+    },
+    async createOrderForCustomer(doc: IOrder) {
+      ordersMap.set(doc.id, { ...doc });
+      return { ...doc };
+    },
+    async findProductById(productId: string) {
+      const p = INITIAL_PRODUCTS.find((item) => item.id === productId);
+      if (!p) return null;
+      return {
+        id: p.id,
+        store_type: p.storeType,
+        name: p.name,
+        category: p.category,
+        price: p.price,
+        photo_url: p.photoUrl,
+      };
+    },
+    async listWalletTransactionsForCustomer(customerId: string) {
+      return Array.from(walletTransactionsMap.values())
+        .filter((tx) => tx.customer_id === customerId)
+        .sort((a, b) => b.created_at.localeCompare(a.created_at))
+        .map((tx) => ({ ...tx }));
+    },
+  };
+
+  const authStore: CustomerAuthStore = {
+    findSessionByToken: (token) => customerAccountStore.findSessionByToken(token),
+    deleteSessionByToken: (token) => customerAccountStore.deleteSessionByToken(token),
+    findCustomerById: (id) => customerAccountStore.findCustomerById(id),
+    findCustomerByEmail: (email) => customerAccountStore.findCustomerByEmail(email),
+    createSession: (customerId) => customerAccountStore.createSession(customerId),
   };
 
   const eligibilityRepo: WalletEligibilityRepository = {
@@ -410,6 +717,51 @@ export function createDevDemoSandbox(options: { lockDelayMs?: number } = {}): De
     };
   };
 
+  // Dev-only Admin Auth Middleware for sandbox (strictly rejects customer tokens & unauthenticated callers)
+  const requireDevAdminAuth = (req: AuthenticatedAdminRequest, res: Response, next: () => void): void => {
+    let token: string | undefined;
+    const authHeader = req.headers.authorization;
+    if (authHeader?.startsWith('Bearer ')) {
+      token = authHeader.slice(7).trim();
+    } else if (typeof req.headers['x-admin-token'] === 'string') {
+      token = req.headers['x-admin-token'].trim();
+    } else if (req.headers.cookie) {
+      const cookies = req.headers.cookie.split(';').map((c) => c.trim());
+      const match = cookies.find((c) => c.startsWith('admin_session='));
+      if (match) {
+        token = decodeURIComponent(match.substring('admin_session='.length));
+      }
+    }
+
+    if (!token) {
+      res.status(401).json({ error: 'Unauthorized: Admin authentication token required' });
+      return;
+    }
+
+    const sess = devAdminSessions.get(token);
+    if (!sess || new Date(sess.expiresAt) <= new Date()) {
+      res.status(401).json({ error: 'Unauthorized: Invalid or expired admin session' });
+      return;
+    }
+
+    const admin = devAdmins.get(sess.adminId);
+    if (!admin || admin.status !== 'active') {
+      res.status(401).json({ error: 'Unauthorized: Admin account unavailable' });
+      return;
+    }
+
+    req.admin = {
+      id: admin.id,
+      email: admin.email,
+      name: admin.name,
+      role: admin.role,
+      status: admin.status,
+      created_at: admin.created_at,
+      last_login_at: admin.last_login_at ?? undefined,
+    };
+    next();
+  };
+
   const router = Router();
 
   // Public dev-demo discovery endpoint (lists clearly labelled demo customer presets & demo astrologers)
@@ -430,6 +782,105 @@ export function createDevDemoSandbox(options: { lockDelayMs?: number } = {}): De
     });
   });
 
+  // Dev-only Admin Auth routes for local preview when Atlas IP allowlisting is pending
+  router.post('/admin/auth/setup-demo', (req: Request, res: Response) => {
+    const email = (typeof req.body?.email === 'string' && req.body.email.trim() ? req.body.email.trim() : 'admin@platform.com').toLowerCase();
+    const temporaryPassword =
+      typeof req.body?.password === 'string' && req.body.password.length > 0
+        ? req.body.password
+        : devAdminPassword;
+    const { hash, salt } = hashPassword(temporaryPassword);
+    devAdmins.set(devAdminId, {
+      id: devAdminId,
+      email,
+      name: 'Platform Super Admin (Dev Sandbox)',
+      password_hash: hash,
+      salt,
+      role: 'super_admin',
+      status: 'active',
+      created_at: new Date().toISOString(),
+      last_login_at: null,
+    });
+    res.json({
+      success: true,
+      message: 'Development sandbox admin ready',
+      email,
+      temporaryPassword,
+      dataSource: 'dev-demo-sandbox',
+    });
+  });
+
+  router.post('/admin/auth/login', (req: Request, res: Response) => {
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const admin = Array.from(devAdmins.values()).find((a) => a.email === email);
+    if (!admin || !verifyPassword(password, admin.password_hash, admin.salt)) {
+      res.status(401).json({ error: 'Invalid admin credentials' });
+      return;
+    }
+    const token = `devadmin_${crypto.randomBytes(24).toString('hex')}`;
+    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    admin.last_login_at = new Date().toISOString();
+    devAdminSessions.set(token, { adminId: admin.id, expiresAt });
+
+    const secure = isHttpsRequest(req);
+    res.cookie('admin_session', token, {
+      httpOnly: true,
+      sameSite: secure ? 'none' : 'lax',
+      secure,
+      partitioned: secure,
+      path: '/',
+      maxAge: 24 * 60 * 60 * 1000,
+    });
+
+    res.json({
+      token,
+      expiresAt,
+      dataSource: 'dev-demo-sandbox',
+      admin: {
+        id: admin.id,
+        email: admin.email,
+        name: admin.name,
+        role: admin.role,
+        status: admin.status,
+      },
+    });
+  });
+
+  router.get('/admin/auth/me', requireDevAdminAuth, (req: AuthenticatedAdminRequest, res: Response) => {
+    res.json({ admin: req.admin, dataSource: 'dev-demo-sandbox' });
+  });
+
+  router.post('/admin/auth/logout', requireDevAdminAuth, (req: AuthenticatedAdminRequest, res: Response) => {
+    const authHeader = req.headers.authorization;
+    const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+    if (token) devAdminSessions.delete(token);
+    res.clearCookie('admin_session', { path: '/' });
+    res.json({ success: true, dataSource: 'dev-demo-sandbox' });
+  });
+
+  // Mount Milestone A & B Customer Registration/Login/OTP & Account Portal router on dev-demo sandbox
+  router.use(
+    '/customers',
+    createCustomerAccountRouter({
+      store: customerAccountStore,
+      portalStore: customerPortalStore,
+      rateLimiter: sandboxRateLimiter,
+      dataSource: 'dev-demo-sandbox',
+    })
+  );
+
+  // Mount Milestone A & B Admin Customer Management router on dev-demo sandbox
+  router.use(
+    '/admin/customers',
+    createAdminCustomerRouter({
+      store: customerAccountStore,
+      adminAuthMiddleware: requireDevAdminAuth,
+      auditLogger: async () => undefined,
+      dataSource: 'dev-demo-sandbox',
+    })
+  );
+
   // Mount the exact production wallet & customer auth router backed by the isolated dev-demo sandbox
   router.use(
     '/',
@@ -447,6 +898,9 @@ export function createDevDemoSandbox(options: { lockDelayMs?: number } = {}): De
     customers,
     astrologers,
     sessions,
+    consultationsMap,
+    ordersMap,
+    walletTransactionsMap,
     activeConsultationCustomerIds,
   };
 }

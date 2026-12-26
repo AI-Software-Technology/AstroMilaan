@@ -1,5 +1,6 @@
 import React from 'react';
 import { AppProvider, useApp } from './context/AppContext';
+import { AstrologyAuthProvider, useAstrologyAuth } from './context/AstrologyAuthContext';
 import { BirthProfilesProvider } from './context/BirthProfilesContext';
 import { Navbar } from './components/common/Navbar';
 import { Footer } from './components/common/Footer';
@@ -51,7 +52,10 @@ import { getCalculatorMetaBySlug } from './data/calculators';
 import { ZodiacCompatibilityModule } from './components/astrology/compatibility/ZodiacCompatibilityModule';
 import { TarotModule } from './components/astrology/tarot/TarotModule';
 import { AstrologyStore } from './components/store/AstrologyStore';
-import { AstrologyAccountView } from './components/account/AstrologyAccountView';
+import { AstrologyCustomerDashboard } from './components/account/AstrologyCustomerDashboard';
+import { AstrologyAuthModal } from './components/astrology/AstrologyAuthModal';
+import { AstrologyAuthGate } from './components/astrology/AstrologyAuthGate';
+import { CustomerProfileModal } from './components/account/CustomerProfileModal';
 import { AstrologerDetailModal } from './components/astrology/AstrologerDetailModal';
 import { AstrologerProfilePage } from './components/astrology/AstrologerProfilePage';
 import { LowWalletBalanceModal } from './components/astrology/LowWalletBalanceModal';
@@ -78,8 +82,11 @@ import { RouteSeoManager } from './components/common/RouteSeoManager';
 const MainContent: React.FC = () => {
   const {
     currentTab,
+    setCurrentTab,
     setIsVerificationModalOpen,
     isAuthenticated,
+    hasServerCustomerSession,
+    isCustomerSessionHydrating,
     activeAstroSubPage,
     horoscopeRoute,
     compatibilityRoute,
@@ -88,6 +95,11 @@ const MainContent: React.FC = () => {
     selectedAstrologer,
     setSelectedAstrologer,
   } = useApp();
+
+  const {
+    isAuthenticated: isAstroCustomerAuthenticated,
+    isHydrating: isAstroCustomerHydrating,
+  } = useAstrologyAuth();
 
   // If user navigated to verification from navbar, open modal or render account verification
   React.useEffect(() => {
@@ -135,13 +147,27 @@ const MainContent: React.FC = () => {
     return <AuthGate targetTabName={tabLabels[currentTab] || 'Protected Member Area'} isAstrologySection={false} />;
   }
 
-  if (!isAuthenticated && isProtectedAstrologyTab) {
+  if (isProtectedAstrologyTab && isAstroCustomerHydrating && !isAstroCustomerAuthenticated) {
+    return (
+      <main
+        className="min-h-[calc(100vh-140px)] flex items-center justify-center px-4 py-20"
+        data-testid="astrology-session-loading"
+      >
+        <div className="flex flex-col items-center gap-3 text-center">
+          <div className="w-8 h-8 rounded-full border-2 border-[#E7D4B5] border-t-[#6B2B12] animate-spin" />
+          <p className="text-sm font-medium text-[#5C3D28]">Verifying your Astrology session...</p>
+        </div>
+      </main>
+    );
+  }
+
+  if (!isAstroCustomerAuthenticated && !isAstroCustomerHydrating && isProtectedAstrologyTab) {
     const tabLabels: Record<string, string> = {
       astrology_chats: 'Astrologer Consultations & Chat',
-      my_consultations: 'My Booked Consultations',
-      astro_account: 'My Astrology Account'
+      my_consultations: 'My Consultations',
+      astro_account: 'My Astrology Customer Account'
     };
-    return <AuthGate targetTabName={tabLabels[currentTab] || 'Protected Astrology Area'} isAstrologySection={true} />;
+    return <AstrologyAuthGate sectionTitle={tabLabels[currentTab] || 'Protected Astrology Area'} />;
   }
 
   return (
@@ -203,7 +229,7 @@ const MainContent: React.FC = () => {
       {currentTab === 'astrology_chats' && <AstrologerChatsView />}
       {currentTab === 'live_sessions' && <AstrologyLiveView />}
       {currentTab === 'astro_store' && <AstrologyStore />}
-      {(currentTab === 'my_consultations' || currentTab === 'astro_account') && <AstrologyAccountView />}
+      {(currentTab === 'my_consultations' || currentTab === 'astro_account') && <AstrologyCustomerDashboard />}
     </main>
   );
 };
@@ -287,6 +313,8 @@ const AppShell: React.FC = () => {
       <ProductDetailModal />
       <ReelModal />
       <AuthModal />
+      <AstrologyAuthModal />
+      <CustomerProfileModal />
       <ToastContainer />
     </div>
   );
@@ -295,9 +323,11 @@ const AppShell: React.FC = () => {
 export default function App() {
   return (
     <AppProvider>
-      <BirthProfilesProvider>
-        <AppShell />
-      </BirthProfilesProvider>
+      <AstrologyAuthProvider>
+        <BirthProfilesProvider>
+          <AppShell />
+        </BirthProfilesProvider>
+      </AstrologyAuthProvider>
     </AppProvider>
   );
 }

@@ -1,209 +1,108 @@
 import React, { useState } from 'react';
-import { useApp } from '../../context/AppContext';
-
-const DAYS = ['Today', 'Tomorrow', 'Saturday', 'Sunday', 'Monday'];
-const TIMES = [
-  '09:00 AM',
-  '10:00 AM',
-  '11:30 AM',
-  '01:00 PM',
-  '02:30 PM',
-  '04:00 PM',
-  '05:30 PM',
-  '07:00 PM',
-  '08:30 PM'
-];
+import { CalendarClock, Plus, Trash2 } from 'lucide-react';
+import { astrologerPortalApi } from '../../services/astrologerPortalApi';
+import { useAstrologerLive } from './AstrologerLiveContext';
 
 export const AstrologerScheduleView: React.FC = () => {
-  const {
-    currentAstrologer,
-    isAstrologerOnline,
-    toggleAstrologerAvailability,
-    addScheduleSlot,
-    removeScheduleSlot,
-    showToast
-  } = useApp();
+  const { account, setAuthenticatedAccount, toggleOnline } = useAstrologerLive();
+  const profile = account?.profile;
+  const [newSlot, setNewSlot] = useState('');
+  const [isSaving, setIsSaving] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
 
-  const [selectedDay, setSelectedDay] = useState(DAYS[0]);
-  const [selectedTime, setSelectedTime] = useState(TIMES[2]);
-  const [customSlot, setCustomSlot] = useState('');
-  const [error, setError] = useState<string | null>(null);
+  const slots = profile?.availableSlots || [];
 
-  const handleAddSlot = (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-
-    const slotText = customSlot.trim() || `${selectedDay} ${selectedTime}`;
-    const added = addScheduleSlot(slotText);
-    if (!added) {
-      setError(`Slot "${slotText}" already exists in your schedule or is invalid.`);
-    } else {
-      setCustomSlot('');
+  const saveSlots = async (nextSlots: string[]) => {
+    setIsSaving(true);
+    setMsg(null);
+    try {
+      const res = await astrologerPortalApi.updateAvailability({ availableSlots: nextSlots });
+      setAuthenticatedAccount(res.astrologer);
+      setMsg('Availability schedule saved.');
+    } catch (err: any) {
+      setMsg(err?.message || 'Unable to save schedule.');
+    } finally {
+      setIsSaving(false);
     }
   };
 
+  const handleAdd = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = newSlot.trim();
+    if (!trimmed || slots.includes(trimmed)) return;
+    setNewSlot('');
+    void saveSlots([...slots, trimmed]);
+  };
+
   return (
-    <div className="space-y-6">
-      
-      {/* Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-2 border-b border-neutral-200">
+    <div className="space-y-5">
+      <div className="bg-[#FFFDF9] rounded-2xl border border-[#E8D0A3] p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <h1 className="font-serif text-2xl sm:text-3xl font-medium text-neutral-900 tracking-tight">
-            Availability & Schedule
+          <h1 className="font-serif text-2xl font-semibold text-[#5C3008] flex items-center gap-2">
+            <CalendarClock className="w-5 h-5 text-[#85420E]" />
+            <span>Availability &amp; Schedule</span>
           </h1>
-          <p className="text-xs sm:text-sm text-neutral-600">
-            Configure your customer-facing consultation time slots. Slots added here immediately reflect in customer booking calendars.
-          </p>
+          <p className="text-xs text-[#6B4A35] mt-1">Control your online status and bookable consultation time slots.</p>
         </div>
-
-        {/* Live sync banner */}
-        <span className="text-[11px] px-3 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 self-start sm:self-auto font-medium">
-          ✓ Synced with Customer Booking Calendar
-        </span>
-      </div>
-
-      {/* Instant Availability Switch Card */}
-      <div className="bg-white rounded-2xl border border-neutral-200/90 shadow-xs p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div className="space-y-1">
-          <div className="flex items-center gap-2">
-            <span className={`w-3 h-3 rounded-full ${isAstrologerOnline ? 'bg-emerald-500 animate-pulse' : 'bg-neutral-400'}`} />
-            <h2 className="font-serif text-lg font-medium text-neutral-900">
-              Instant Consultation Mode
-            </h2>
-          </div>
-          <p className="text-xs text-neutral-600 max-w-xl leading-relaxed">
-            When toggled <strong>Online</strong>, customers can initiate immediate 2-minute trial calls and instant horary chat queries without waiting for a scheduled booking.
-          </p>
-        </div>
-
         <button
-          onClick={toggleAstrologerAvailability}
-          className={`px-5 py-2.5 rounded-xl border text-xs font-semibold transition-colors cursor-pointer shrink-0 shadow-2xs ${
-            isAstrologerOnline
-              ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-700'
-              : 'bg-neutral-100 hover:bg-neutral-200 text-neutral-800 border-neutral-300'
+          type="button"
+          onClick={() => void toggleOnline()}
+          className={`px-4 py-2 rounded-xl text-xs font-bold border cursor-pointer ${
+            profile?.isOnline
+              ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+              : 'bg-white border-[#DFC48F] text-[#5C3008]'
           }`}
         >
-          {isAstrologerOnline ? 'Status: ONLINE (Accepting)' : 'Status: AWAY / OFFLINE'}
+          {profile?.isOnline ? 'Currently Online' : 'Currently Offline'}
         </button>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        
-        {/* Left: Active Slots List */}
-        <div className="lg:col-span-2 bg-white rounded-2xl border border-neutral-200/90 shadow-xs p-6 space-y-4">
-          <div className="flex items-center justify-between pb-3 border-b border-neutral-100">
-            <h3 className="font-serif text-lg font-medium text-neutral-900">
-              Active Customer-Facing Slots ({currentAstrologer.availableSlots.length})
-            </h3>
-            <span className="text-[11px] text-neutral-400">
-              Click '✕' to remove an unavailable slot
-            </span>
-          </div>
+      {msg && (
+        <div className="p-3 rounded-xl bg-[#FFF6DF] border border-[#DFC48F] text-xs text-[#5C3008]">
+          {msg}
+        </div>
+      )}
 
-          {currentAstrologer.availableSlots.length === 0 ? (
-            <div className="p-8 text-center space-y-2">
-              <p className="text-xs text-neutral-500">
-                You have no active time slots configured. Customers will not be able to book scheduled consultations.
-              </p>
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              {currentAstrologer.availableSlots.map((slot, idx) => (
-                <div
-                  key={idx}
-                  className="p-3.5 rounded-xl border border-neutral-200 bg-neutral-50/70 hover:border-amber-300 transition-colors flex items-center justify-between text-xs"
+      <div className="bg-[#FFFDF9] rounded-2xl border border-[#E8D0A3] p-5 space-y-4">
+        <form onSubmit={handleAdd} className="flex gap-2">
+          <input
+            type="text"
+            value={newSlot}
+            onChange={(e) => setNewSlot(e.target.value)}
+            placeholder="e.g., Tomorrow, 11:00 AM"
+            className="flex-1 px-3.5 py-2 rounded-xl border border-[#DFC48F] bg-white text-xs"
+          />
+          <button
+            type="submit"
+            disabled={isSaving}
+            className="px-4 py-2 rounded-xl bg-[#FFC43D] hover:bg-[#F5B82E] text-[#29252A] font-bold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Add Slot</span>
+          </button>
+        </form>
+
+        {slots.length === 0 ? (
+          <p className="text-xs text-[#7A5B47] py-4 text-center">No consultation slots added yet.</p>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+            {slots.map((slot) => (
+              <div key={slot} className="px-3.5 py-2.5 rounded-xl bg-[#FAF3E3]/70 border border-[#E8D0A3] flex items-center justify-between text-xs">
+                <span className="font-semibold text-[#3D2E1E]">{slot}</span>
+                <button
+                  type="button"
+                  disabled={isSaving}
+                  onClick={() => void saveSlots(slots.filter((s) => s !== slot))}
+                  className="text-rose-700 hover:text-rose-900 cursor-pointer"
+                  aria-label={`Remove ${slot}`}
                 >
-                  <div className="flex items-center gap-2.5">
-                    <span className="text-amber-600">⏰</span>
-                    <span className="font-medium text-neutral-900">{slot}</span>
-                  </div>
-
-                  <button
-                    onClick={() => removeScheduleSlot(slot)}
-                    className="p-1 rounded-md text-neutral-400 hover:text-red-600 transition-colors cursor-pointer"
-                    title={`Remove ${slot}`}
-                  >
-                    ✕
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-
-          <div className="p-3.5 rounded-xl bg-amber-50/60 border border-amber-200/60 text-xs text-neutral-700 space-y-1">
-            <p className="font-semibold text-[#85420E]">Calendar Synchronization Behavior:</p>
-            <p className="leading-relaxed">
-              When an Astrology customer navigates to your public profile on the customer site and clicks <em>"Book Consultation"</em>, they will see this exact list of appointment options.
-            </p>
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ))}
           </div>
-        </div>
-
-        {/* Right: Add New Slot */}
-        <div className="bg-white rounded-2xl border border-neutral-200/90 shadow-xs p-6 space-y-4 text-xs">
-          <h3 className="font-serif text-lg font-medium text-neutral-900">
-            Add New Available Slot
-          </h3>
-
-          {error && (
-            <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700">
-              {error}
-            </div>
-          )}
-
-          <form onSubmit={handleAddSlot} className="space-y-4">
-            <div>
-              <label className="block font-medium text-neutral-700 mb-1">
-                Day / Date
-              </label>
-              <select
-                value={selectedDay}
-                onChange={e => setSelectedDay(e.target.value)}
-                className="w-full p-2.5 rounded-lg border border-neutral-300 text-xs bg-white text-neutral-900 outline-hidden focus:border-[#85420E]"
-              >
-                {DAYS.map(day => (
-                  <option key={day} value={day}>{day}</option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <label className="block font-medium text-neutral-700 mb-1">
-                Time Window
-              </label>
-              <select
-                value={selectedTime}
-                onChange={e => setSelectedTime(e.target.value)}
-                className="w-full p-2.5 rounded-lg border border-neutral-300 text-xs bg-white text-neutral-900 outline-hidden focus:border-[#85420E]"
-              >
-                {TIMES.map(time => (
-                  <option key={time} value={time}>{time}</option>
-                ))}
-              </select>
-            </div>
-
-            <div className="pt-1">
-              <span className="text-[11px] text-neutral-500 block mb-1">Or enter a custom time slot label:</span>
-              <input
-                type="text"
-                value={customSlot}
-                onChange={e => setCustomSlot(e.target.value)}
-                placeholder="e.g. Next Tuesday 4:00 PM"
-                className="w-full p-2 rounded-lg border border-neutral-300 text-xs text-neutral-900 outline-hidden focus:border-[#85420E]"
-              />
-            </div>
-
-            <button
-              type="submit"
-              className="w-full py-2.5 px-4 rounded-lg bg-[#FFC43D] hover:bg-[#eab233] text-[#29252A] font-semibold text-xs transition-colors cursor-pointer shadow-xs"
-            >
-              + Add Available Slot →
-            </button>
-          </form>
-        </div>
-
+        )}
       </div>
-
     </div>
   );
 };

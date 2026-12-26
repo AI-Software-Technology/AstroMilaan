@@ -161,6 +161,23 @@ export interface AuthenticatedAdminRequest extends Request {
   admin?: Omit<AdminUserRecord, 'password_hash' | 'salt'>;
 }
 
+export function verifyAdminCookieCsrf(req: Request): boolean {
+  const method = (req.method || 'GET').toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return true;
+  if (req.headers['x-requested-with']) return true;
+
+  const origin = req.headers.origin;
+  const host = (req.headers['x-forwarded-host'] as string | undefined) || req.headers.host;
+  if (!origin || !host) return false;
+  try {
+    const parsedOrigin = new URL(origin);
+    const expectedHost = host.split(',')[0].trim().toLowerCase();
+    return parsedOrigin.host.toLowerCase() === expectedHost;
+  } catch {
+    return false;
+  }
+}
+
 export async function requireAdminAuth(
   req: AuthenticatedAdminRequest,
   res: Response,
@@ -168,6 +185,7 @@ export async function requireAdminAuth(
 ): Promise<void> {
   try {
     let token: string | undefined;
+    let source: 'header' | 'cookie' = 'header';
 
     const authHeader = req.headers.authorization;
     if (authHeader?.startsWith('Bearer ')) {
@@ -181,11 +199,17 @@ export async function requireAdminAuth(
       const match = cookies.find(c => c.startsWith('admin_session='));
       if (match) {
         token = decodeURIComponent(match.substring('admin_session='.length));
+        source = 'cookie';
       }
     }
 
     if (!token) {
       res.status(401).json({ error: 'Unauthorized: Admin authentication token required' });
+      return;
+    }
+
+    if (source === 'cookie' && !verifyAdminCookieCsrf(req)) {
+      res.status(403).json({ error: 'Forbidden: Cross-site cookie mutation rejected' });
       return;
     }
 

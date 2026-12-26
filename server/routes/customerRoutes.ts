@@ -29,8 +29,17 @@ import {
   HoroscopeDayVariant,
   ZodiacSignSlug,
 } from '../../src/types';
+import {
+  createAstrologyCustomerAuthMiddleware,
+  extractAstrologySessionCookie,
+  type AuthenticatedAstrologyCustomerRequest,
+} from '../auth/astrologyCustomerAuth';
+import { mongoAstrologyCustomerPortalStore } from '../services/astrologyCustomerPortalService';
+import { recordAstrologyCustomerActivity } from '../services/astrologyActivityService';
+import crypto from 'node:crypto';
 
 export const customerRouter = Router();
+const astrologySessionAuth = createAstrologyCustomerAuthMiddleware();
 
 // ================= MATRIMONIAL ================= //
 
@@ -207,11 +216,12 @@ customerRouter.get('/astrology/astrologers', async (_req: Request, res: Response
   try {
     const raw = await AstrologerModel.find({ status: 'approved', visibility: 'visible' })
       .sort({ is_online: -1, rating: -1 })
-      .select('-_id')
+      .select('-_id -email -phone')
       .lean();
 
     const staticMap = new Map(INITIAL_ASTROLOGERS.map(item => [item.id, item]));
     const astrologers = raw.map(a => {
+      const { email: _omitEmail, phone: _omitPhone, ...publicFields } = a as typeof a & { email?: string; phone?: string };
       const staticMatch = staticMap.get(a.id);
       const parsedSpecialties =
         Array.isArray(a.specialties) && a.specialties.length > 0
@@ -238,7 +248,7 @@ customerRouter.get('/astrology/astrologers', async (_req: Request, res: Response
       const isOnline = availabilityStatus === 'online';
 
       return {
-        ...a,
+        ...publicFields,
         specialties: parsedSpecialties,
         expertise: parsedSpecialties,
         languages: parsedLanguages,
@@ -350,17 +360,33 @@ customerRouter.get('/astrology/consultations', async (req: Request, res: Respons
 // POST /api/astrology/consultations
 customerRouter.post('/astrology/consultations', async (req: Request, res: Response): Promise<void> => {
   try {
+    const hasAstroSessionCookie = Boolean(extractAstrologySessionCookie(req));
+    let authenticatedAstroCustomer: AuthenticatedAstrologyCustomerRequest['astrologyCustomer'] | null = null;
+
+    if (hasAstroSessionCookie) {
+      let passedAuth = false;
+      await astrologySessionAuth(req as AuthenticatedAstrologyCustomerRequest, res, () => {
+        passedAuth = true;
+      });
+      if (!passedAuth || res.headersSent) return;
+      authenticatedAstroCustomer = (req as AuthenticatedAstrologyCustomerRequest).astrologyCustomer;
+    }
+
     const astrologerId = asCleanString(req.body?.astrologerId);
-    const type = asCleanString(req.body?.type);
+    const type = (asCleanString(req.body?.type) || '').toLowerCase();
     const scheduledDate = asCleanString(req.body?.scheduledDate);
     const scheduledTimeSlot = asCleanString(req.body?.scheduledTimeSlot);
-    const durationMinutes = Number(req.body?.durationMinutes) || 30;
-    const fee = Number(req.body?.fee) || 1200;
+    const durationMinutes = Math.max(1, Math.min(180, Math.floor(Number(req.body?.durationMinutes) || 30)));
     const birthDetails = req.body?.birthDetails && typeof req.body.birthDetails === 'object' ? req.body.birthDetails : null;
-    const customerId = asCleanString(req.body?.customerId) || 'usr_demo_001';
-    const customerName = asCleanString(req.body?.customerName) || 'Arjun Mehra';
+    const customerId = authenticatedAstroCustomer
+      ? authenticatedAstroCustomer.customer_id
+      : asCleanString(req.body?.customerId) || 'usr_demo_001';
+    const customerName = authenticatedAstroCustomer
+      ? authenticatedAstroCustomer.full_name
+      : asCleanString(req.body?.customerName) || 'Arjun Mehra';
 
-    if (!astrologerId || !type || !['chat', 'video'].includes(type) || !scheduledDate || !scheduledTimeSlot) {
+    const allowedTypes = authenticatedAstroCustomer ? ['chat', 'audio', 'video'] : ['chat', 'video'];
+    if (!astrologerId || !type || !allowedTypes.includes(type) || !scheduledDate || !scheduledTimeSlot) {
       res.status(400).json({ error: 'Missing required consultation booking fields' });
       return;
     }
@@ -371,7 +397,44 @@ customerRouter.post('/astrology/consultations', async (req: Request, res: Respon
       return;
     }
 
-    const id = `cons_${Date.now()}`;
+    if (authenticatedAstroCustomer) {
+      const duplicate = await mongoAstrologyCustomerPortalStore.findDuplicateActiveConsultation({
+        customerId,
+        astrologerId,
+        type: type as 'chat' | 'audio' | 'video',
+        scheduledDate,
+        scheduledTimeSlot,
+      });
+      if (duplicate) {
+        res.status(409).json({
+          error: 'You already have an active consultation booked for this astrologer and time slot.',
+          code: 'DUPLICATE_CONSULTATION',
+        });
+        return;
+      }
+    }
+
+    const perMinRate =
+      type === 'video'
+        ? astrologer.video_rate_per_min
+        : type === 'audio'
+          ? (astrologer.audio_rate_per_min ?? astrologer.chat_rate_per_min)
+          : astrologer.chat_rate_per_min;
+    const rawFee = perMinRate * durationMinutes;
+    const authoritativeFee = authenticatedAstroCustomer
+      ? Math.max(
+          0,
+          durationMinutes === 60
+            ? Math.round(rawFee * 0.85)
+            : durationMinutes === 30
+              ? Math.round(rawFee * 0.9)
+              : Math.round(rawFee)
+        )
+      : Number(req.body?.fee) || 1200;
+
+    const id = authenticatedAstroCustomer
+      ? `cons_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`
+      : `cons_${Date.now()}`;
     const now = new Date().toISOString();
 
     await ConsultationModel.create({
@@ -382,12 +445,13 @@ customerRouter.post('/astrology/consultations', async (req: Request, res: Respon
       astrologer_name: astrologer.name,
       astrologer_photo: astrologer.photo_url,
       astrologer_title: astrologer.title,
-      type: type as 'chat' | 'video',
+      type: type as 'chat' | 'audio' | 'video',
       scheduled_date: scheduledDate,
       scheduled_time_slot: scheduledTimeSlot,
       duration_minutes: durationMinutes,
       status: 'requested',
-      fee,
+      payment_status: authoritativeFee > 0 ? 'Pending' : 'Free',
+      fee: authoritativeFee,
       birth_details: birthDetails,
       created_at: now,
       updated_at: now,
@@ -406,11 +470,36 @@ customerRouter.post('/astrology/consultations', async (req: Request, res: Respon
       scheduledTimeSlot,
       durationMinutes,
       status: 'requested',
-      fee,
+      bookingStatus: 'requested',
+      paymentStatus: authoritativeFee > 0 ? 'Pending' : 'Free',
+      fee: authoritativeFee,
+      amount: authoritativeFee,
       birthDetails,
+      createdAt: now,
+      updatedAt: now,
     };
 
-    res.json({ success: true, consultation: created });
+    if (authenticatedAstroCustomer) {
+      void recordAstrologyCustomerActivity({
+        customerId,
+        eventType: 'consultation_booked',
+        title: `Booked ${type.toUpperCase()} consultation with ${astrologer.name}`,
+        description: `Scheduled ${scheduledDate} · ${scheduledTimeSlot} (${durationMinutes} mins) · ₹${authoritativeFee.toLocaleString('en-IN')}`,
+        referenceType: 'consultation',
+        referenceId: id,
+        actorRole: 'customer',
+        metadata: {
+          type,
+          durationMinutes,
+          fee: authoritativeFee,
+          astrologerId,
+          status: 'requested',
+        },
+        createdAt: now,
+      });
+    }
+
+    res.status(authenticatedAstroCustomer ? 201 : 200).json({ success: true, consultation: created });
   } catch (error) {
     console.error('Failed to create consultation:', error);
     res.status(500).json({ error: 'Failed to create consultation booking' });
@@ -429,10 +518,28 @@ customerRouter.patch('/astrology/consultations/:id/status', async (req: Request,
       return;
     }
 
+    const nowIso = new Date().toISOString();
     await ConsultationModel.updateOne(
       { id },
-      { $set: { status, notes: declinedReason, updated_at: new Date().toISOString() } }
+      { $set: { status, notes: declinedReason, updated_at: nowIso } }
     );
+
+    if (status === 'completed') {
+      const updatedDoc = await ConsultationModel.findOne({ id }).select('-_id').lean();
+      if (updatedDoc?.customer_id && updatedDoc.customer_id.startsWith('astro_cust_')) {
+        void recordAstrologyCustomerActivity({
+          customerId: updatedDoc.customer_id,
+          eventType: 'consultation_completed',
+          title: `Consultation completed with ${updatedDoc.astrologer_name}`,
+          description: `${String(updatedDoc.type || '').toUpperCase()} · ${updatedDoc.duration_minutes} mins`,
+          referenceType: 'consultation',
+          referenceId: updatedDoc.id,
+          actorRole: 'system',
+          metadata: { status: 'completed', fee: Number(updatedDoc.fee || 0) },
+          createdAt: nowIso,
+        });
+      }
+    }
 
     res.json({ success: true, status, id });
   } catch (error) {

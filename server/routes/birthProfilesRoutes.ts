@@ -5,9 +5,16 @@
  * and merges browser-saved guest profiles cleanly on login.
  * Rate-limited, strictly validated, `Cache-Control: no-store`.
  */
-import { Router, Request, Response } from 'express';
+import { Router, Request, Response, NextFunction } from 'express';
 import { SavedBirthProfileModel, type ISavedBirthProfile } from '../db/models';
 import { createRateLimiter } from './kundliRoutes';
+import {
+  defaultAstrologyAuthMiddlewareStore,
+  extractAstrologySessionCookie,
+  hashAstrologySessionToken,
+  isAstrologyCustomerVerified,
+  verifyAstrologyCookieCsrf,
+} from '../auth/astrologyCustomerAuth';
 import {
   MAX_SAVED_BIRTH_PROFILES,
   SavedBirthProfile,
@@ -20,6 +27,65 @@ import {
 export const birthProfilesRouter = Router();
 
 const profilesLimiter = createRateLimiter('birth_profiles', 90, 60_000);
+
+/**
+ * Prevents client-supplied `accountKey` IDOR for dedicated Astrology Customer accounts (`astro_cust_*`).
+ * Whenever `accountKey` targets an Astrology Customer ID, requires a verified `astro_customer_session`
+ * cookie belonging to that exact `customer_id` (and CSRF check on mutations).
+ * Guest/calculator keys continue working without breaking existing calculator flows.
+ */
+async function enforceAstrologyAccountKeyOwnership(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  const rawKey = req.query.accountKey ?? req.body?.accountKey;
+  const accountKey = normalizeAccountKey(rawKey);
+  if (!accountKey || !accountKey.toLowerCase().startsWith('astro_cust_')) {
+    next();
+    return;
+  }
+
+  const rawToken = extractAstrologySessionCookie(req);
+  if (!rawToken) {
+    res.status(401).json({ error: 'Authentication required to access Astrology Customer birth profiles.' });
+    return;
+  }
+
+  if (!verifyAstrologyCookieCsrf(req)) {
+    res.status(403).json({ error: 'Forbidden: Cross-site cookie mutation rejected.' });
+    return;
+  }
+
+  try {
+    const now = new Date();
+    const session = await defaultAstrologyAuthMiddlewareStore.findActiveSessionByTokenHash(
+      hashAstrologySessionToken(rawToken),
+      now
+    );
+    if (!session || session.revoked_at !== null || new Date(session.expires_at).getTime() <= now.getTime()) {
+      res.status(401).json({ error: 'Invalid or expired Astrology Customer session.' });
+      return;
+    }
+
+    const customer = await defaultAstrologyAuthMiddlewareStore.findCustomerById(session.customer_id);
+    if (!customer || customer.account_status !== 'active' || !isAstrologyCustomerVerified(customer)) {
+      res.status(403).json({ error: 'Astrology Customer account is not active or verified.' });
+      return;
+    }
+
+    if (customer.customer_id.toLowerCase() !== accountKey.toLowerCase()) {
+      res.status(403).json({ error: 'Forbidden: Cannot access another Astrology Customer birth profile.' });
+      return;
+    }
+
+    next();
+  } catch {
+    res.status(503).json({ error: 'Unable to verify birth profile authorization right now.' });
+  }
+}
+
+birthProfilesRouter.use(enforceAstrologyAccountKeyOwnership);
 
 function docToProfile(doc: ISavedBirthProfile): SavedBirthProfile {
   return {

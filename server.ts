@@ -15,6 +15,11 @@ import {
 } from './server/db/database';
 import { seedDatabase } from './server/db/seed';
 import {
+  AstrologyCustomerModel,
+  AstrologyCustomerOtpModel,
+  AstrologyCustomerSessionModel,
+} from './server/db/models';
+import {
   getSqliteExportPath,
   migrateSqliteExportToMongo,
 } from './server/scripts/migrateSqliteToMongo';
@@ -24,6 +29,7 @@ import {
   generateSitemapXml,
   injectSiteSeoHtml,
 } from './server/utils/siteSeo';
+import { smtpEmailService } from './server/services/smtpEmailService';
 
 function parseValidPort(value?: string | number | null): number | null {
   if (value === null || value === undefined || value === '') return null;
@@ -132,6 +138,22 @@ async function startServer() {
     } else {
       await seedDatabase();
     }
+
+    // Ensure dedicated Astrology Customer collections and unique/TTL indexes exist
+    // without modifying or deleting any existing database records.
+    await Promise.all([
+      AstrologyCustomerModel.createCollection().catch(() => undefined),
+      AstrologyCustomerSessionModel.createCollection().catch(() => undefined),
+      AstrologyCustomerOtpModel.createCollection().catch(() => undefined),
+    ]);
+    await Promise.all([
+      AstrologyCustomerModel.syncIndexes(),
+      AstrologyCustomerSessionModel.syncIndexes(),
+      AstrologyCustomerOtpModel.syncIndexes(),
+    ]);
+    console.log(
+      '[MongoDB] Verified Astrology Customer collections & indexes (astrology_customers, astrology_customer_sessions, astrology_customer_otps).'
+    );
   });
 
   // Initiate MongoDB Atlas connection without blocking port-3000 HTTP readiness.
@@ -149,8 +171,30 @@ async function startServer() {
     );
   }
 
-  // Express JSON parser
+  // Scoped 5 MB JSON limit strictly for Astrology Customer profile photo upload (base64 of 2 MB binary ~ 2.7 MB)
+  app.use('/api/astrology/customer/profile/photo', express.json({ limit: '5mb' }));
+
+  // Scoped 8 MB JSON limit strictly for Astrologer onboarding private document upload (base64 of 5 MB binary ~ 6.7 MB)
+  app.use('/api/astrologers/apply/documents', express.json({ limit: '8mb' }));
+
+  // Express JSON parser (default tight limit for all other routes)
   app.use(express.json());
+
+  // Return structured JSON for oversized payloads instead of Express HTML error pages
+  app.use((err: any, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (err && (err.type === 'entity.too.large' || err.status === 413)) {
+      res.status(413).json({
+        error: 'Uploaded payload is too large. Profile photos must be 2 MB or smaller and verification documents must be 5 MB or smaller.',
+        code: 'PAYLOAD_TOO_LARGE',
+      });
+      return;
+    }
+    if (err instanceof SyntaxError && 'body' in err) {
+      res.status(400).json({ error: 'Invalid JSON request body.', code: 'INVALID_JSON' });
+      return;
+    }
+    next(err);
+  });
 
   // Mount backend API routes on /api
   app.use('/api', apiRouter);
@@ -291,6 +335,19 @@ async function startServer() {
   httpServer.listen(port, host, () => {
     console.log(`[Server] Full-stack server running on http://${host}:${port}`);
     console.log(`[Server] Admin login available at http://${host}:${port}/admin/login`);
+    const smtpStatus = smtpEmailService.getConfigStatus();
+    if (smtpStatus.configured) {
+      console.log(
+        `[EmailSMTP] Centralized Gmail SMTP configured (host=${smtpStatus.host}, port=${smtpStatus.port}, secure=${smtpStatus.secure}). Running non-blocking verification...`
+      );
+      void smtpEmailService.verifyConnection().catch(() => {
+        // Safe structured failure already logged inside verifyConnection
+      });
+    } else {
+      console.warn(
+        `[EmailSMTP] Gmail SMTP is not yet configured. Missing server secret(s): ${smtpStatus.missingEnvVars.join(', ')}. Configure them in AI Studio Server Secrets to enable live email delivery.`
+      );
+    }
   });
 }
 

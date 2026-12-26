@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useApp } from '../../context/AppContext';
+import { useAstrologyAuth } from '../../context/AstrologyAuthContext';
 import { NavigationTab, AstroSubPageItem } from '../../types';
 import { ASSETS } from '../../data/mockData';
 import {
@@ -28,7 +29,9 @@ export const Navbar: React.FC = () => {
     totalMatrimonialUnread,
     totalAstrologyUnread,
     isAuthenticated,
+    hasServerCustomerSession,
     openAuthModal,
+    openProfileModal,
     logout,
     activeAstroSubPage,
     openAstroSubPage,
@@ -39,6 +42,13 @@ export const Navbar: React.FC = () => {
     openConsultationDirectory,
     setAstroAccountSubTab
   } = useApp();
+
+  const {
+    customer: astroCustomer,
+    isAuthenticated: isAstroCustomerAuthenticated,
+    openAuthModal: openAstroAuthModal,
+    logout: logoutAstroCustomer,
+  } = useAstrologyAuth();
 
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [isUserMenuOpen, setIsUserMenuOpen] = useState(false);
@@ -878,34 +888,199 @@ export const Navbar: React.FC = () => {
             </button>
           )}
 
-          {/* Astrology Wallet Balance Indicator (Server-Authoritative Display) */}
-          {isAstrology && isAuthenticated && (
-            <button
-              type="button"
-              onClick={() => {
-                setCurrentTab('astro_account');
-                window.scrollTo({ top: 0, behavior: 'smooth' });
-              }}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#6B2B12] hover:bg-[#54200C] text-[#FFFDF7] border border-[#8C3B1A] text-[11px] sm:text-xs font-bold shadow-2xs transition-colors cursor-pointer tabular-nums whitespace-nowrap"
-              title="Server-authoritative customer wallet balance"
-            >
-              <span className="hidden sm:inline">Wallet:</span>
-              <span>₹{Math.max(0, Number(user.walletBalance) || 0).toLocaleString('en-IN')}</span>
-            </button>
-          )}
+          {/* Astrology Website Customer Controls:
+              Before login -> Login & Sign Up buttons (open Customer Auth popup in-place)
+              After login  -> Wallet + Customer Profile Avatar & Name -> My Profile, My Account, Logout
+          */}
+          {isAstrology ? (
+            !isAstroCustomerAuthenticated || !astroCustomer ? (
+              <div className="flex items-center gap-1.5" data-testid="navbar-guest-auth-actions">
+                <button
+                  type="button"
+                  onClick={() => openAstroAuthModal('login')}
+                  data-testid="navbar-login-btn"
+                  className="inline-flex items-center px-2.5 sm:px-3 py-1.5 rounded-lg border border-[#85420E]/40 bg-[#FFFDF7] hover:bg-[#FFF6DF] text-[#6B2B12] text-[11px] sm:text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  Login
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openAstroAuthModal('signup')}
+                  data-testid="navbar-signup-btn"
+                  className="inline-flex items-center px-2.5 sm:px-3 py-1.5 rounded-lg bg-[#FFC43D] hover:bg-[#eab233] text-[#3B180A] border border-[#D99B26] text-[11px] sm:text-xs font-bold shadow-2xs transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  Sign Up
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center gap-1.5 sm:gap-2" data-testid="navbar-authenticated-customer">
+                {/* Authoritative Astrology Customer Wallet Balance */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAstroAccountSubTab('wallet');
+                    setCurrentTab('astro_account');
+                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                  }}
+                  data-testid="navbar-wallet-badge"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#6B2B12] hover:bg-[#54200C] text-[#FFFDF7] border border-[#8C3B1A] text-[11px] sm:text-xs font-bold shadow-2xs transition-colors cursor-pointer tabular-nums whitespace-nowrap"
+                  title="Open My Wallet"
+                >
+                  <span className="hidden sm:inline">Wallet:</span>
+                  <span>₹{Math.max(0, Number(astroCustomer.wallet_balance) || 0).toLocaleString('en-IN')}</span>
+                </button>
 
-          {isAstrology && !isAuthenticated && (
-            <button
-              type="button"
-              onClick={() => openAuthModal('login')}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#FFC43D] hover:bg-[#eab233] text-[#3B180A] border border-[#D99B26] text-[11px] sm:text-xs font-bold shadow-2xs transition-colors cursor-pointer whitespace-nowrap"
-            >
-              Sign In
-            </button>
-          )}
+                {/* Astrology Customer Avatar & 4-Section Dropdown */}
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setIsUserMenuOpen(!isUserMenuOpen)}
+                    aria-haspopup="true"
+                    aria-expanded={isUserMenuOpen}
+                    data-testid="navbar-customer-menu-btn"
+                    className="flex items-center gap-1.5 pl-1 pr-2 py-1 rounded-full border border-[#E8C067] bg-[#FFF8E6] hover:bg-[#FFF0CC] transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FFC43D]"
+                    aria-label="Astrology Customer Menu"
+                    title={`${astroCustomer.full_name} — Astrology Account`}
+                  >
+                    {astroCustomer.profile_photo_url ? (
+                      <img
+                        src={astroCustomer.profile_photo_url}
+                        alt={astroCustomer.full_name}
+                        className="w-7 h-7 rounded-full object-cover border border-[#FFC43D] shrink-0"
+                      />
+                    ) : (
+                      <span className="w-7 h-7 rounded-full bg-[#6B2B12] text-[#FFC43D] border border-[#FFC43D] flex items-center justify-center text-[11px] font-bold shrink-0">
+                        {(astroCustomer.full_name || 'AM')
+                          .trim()
+                          .split(/\s+/)
+                          .map((part) => part[0])
+                          .slice(0, 2)
+                          .join('')
+                          .toUpperCase()}
+                      </span>
+                    )}
+                    <span
+                      data-testid="navbar-customer-name"
+                      className="hidden sm:inline max-w-[110px] truncate text-xs font-bold text-[#3B180A]"
+                    >
+                      {astroCustomer.full_name}
+                    </span>
+                    <svg
+                      className={`w-3.5 h-3.5 text-[#85420E] transition-transform ${isUserMenuOpen ? 'rotate-180' : ''}`}
+                      fill="none"
+                      stroke="currentColor"
+                      viewBox="0 0 24 24"
+                    >
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+                    </svg>
+                  </button>
 
-          {/* Customer Avatar / Profile Menu */}
-          {!isAuthenticated && !isAstrology ? (
+                  {isUserMenuOpen && (
+                    <>
+                      <div
+                        className="fixed inset-0 z-40"
+                        onClick={() => setIsUserMenuOpen(false)}
+                      />
+                      <div
+                        role="menu"
+                        aria-label="Astrology customer account menu"
+                        data-testid="navbar-customer-dropdown"
+                        className="absolute right-0 mt-2 w-64 rounded-xl bg-white border border-[#FFE5A3] shadow-xl py-3 px-3 z-50 animate-in fade-in slide-in-from-top-2 text-xs"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <div className="pb-2.5 mb-2 border-b border-neutral-100">
+                          <p className="font-bold text-[#3B180A] truncate">{astroCustomer.full_name}</p>
+                          <p className="text-[11px] text-neutral-500 truncate">{astroCustomer.email}</p>
+                        </div>
+
+                        <div className="space-y-1 py-1">
+                          <button
+                            role="menuitem"
+                            type="button"
+                            data-testid="menu-my-profile-btn"
+                            onClick={() => {
+                              setIsUserMenuOpen(false);
+                              setAstroAccountSubTab('profile');
+                              setCurrentTab('astro_account');
+                              window.scrollTo({ top: 0, behavior: 'smooth' });
+                            }}
+                            className="w-full text-left px-2.5 py-2 rounded-lg font-semibold text-[#3B180A] hover:bg-[#FFF6DF] hover:text-[#85420E] flex items-center justify-between cursor-pointer transition-colors"
+                          >
+                            <span>My Profile</span>
+                            <span className="text-[#85420E]">→</span>
+                          </button>
+
+                          <button
+                            role="menuitem"
+                            type="button"
+                            data-testid="menu-my-consultations-btn"
+                            onClick={() => {
+                              setIsUserMenuOpen(false);
+                              setAstroAccountSubTab('consultations');
+                              setCurrentTab('astro_account');
+                              window.scrollTo({ top: 0, behavior: 'smooth' });
+                            }}
+                            className="w-full text-left px-2.5 py-2 rounded-lg font-semibold text-[#3B180A] hover:bg-[#FFF6DF] hover:text-[#85420E] flex items-center justify-between cursor-pointer transition-colors"
+                          >
+                            <span>My Consultations</span>
+                            <span className="text-[#85420E]">→</span>
+                          </button>
+
+                          <button
+                            role="menuitem"
+                            type="button"
+                            data-testid="menu-my-wallet-btn"
+                            onClick={() => {
+                              setIsUserMenuOpen(false);
+                              setAstroAccountSubTab('wallet');
+                              setCurrentTab('astro_account');
+                              window.scrollTo({ top: 0, behavior: 'smooth' });
+                            }}
+                            className="w-full text-left px-2.5 py-2 rounded-lg font-semibold text-[#3B180A] hover:bg-[#FFF6DF] hover:text-[#85420E] flex items-center justify-between cursor-pointer transition-colors"
+                          >
+                            <span>My Wallet</span>
+                            <span className="text-[#85420E]">→</span>
+                          </button>
+
+                          <button
+                            role="menuitem"
+                            type="button"
+                            data-testid="menu-my-orders-btn"
+                            onClick={() => {
+                              setIsUserMenuOpen(false);
+                              setAstroAccountSubTab('orders');
+                              setCurrentTab('astro_account');
+                              window.scrollTo({ top: 0, behavior: 'smooth' });
+                            }}
+                            className="w-full text-left px-2.5 py-2 rounded-lg font-semibold text-[#3B180A] hover:bg-[#FFF6DF] hover:text-[#85420E] flex items-center justify-between cursor-pointer transition-colors"
+                          >
+                            <span>Product Orders & Tracking</span>
+                            <span className="text-[#85420E]">→</span>
+                          </button>
+                        </div>
+
+                        <div className="pt-2 mt-2 border-t border-neutral-100">
+                          <button
+                            role="menuitem"
+                            type="button"
+                            data-testid="menu-logout-btn"
+                            onClick={async () => {
+                              setIsUserMenuOpen(false);
+                              await logoutAstroCustomer();
+                              setCurrentTab('astro_home');
+                            }}
+                            className="w-full text-left px-2.5 py-1.5 rounded-lg font-semibold cursor-pointer flex items-center justify-between transition-colors text-red-700 hover:bg-red-50"
+                          >
+                            <span>Logout</span>
+                          </button>
+                        </div>
+                      </div>
+                    </>
+                  )}
+                </div>
+              </div>
+            )
+          ) : !isAuthenticated ? (
             <div className="flex items-center gap-2">
               <button
                 onClick={() => openAuthModal('login')}
@@ -927,190 +1102,69 @@ export const Navbar: React.FC = () => {
                 onClick={() => setIsUserMenuOpen(!isUserMenuOpen)}
                 aria-haspopup="true"
                 aria-expanded={isUserMenuOpen}
-                className={`flex items-center gap-2 p-1 rounded-full transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FFC43D] ${
-                  isAstrology
-                    ? isAstroAccountActive
-                      ? 'ring-2 ring-[#FFC43D] bg-[#FFF6DF]'
-                      : 'hover:ring-2 hover:ring-[#FFC43D]'
-                    : 'hover:ring-2 hover:ring-rose-200'
-                }`}
+                className="flex items-center gap-2 p-1 rounded-full transition-all cursor-pointer hover:ring-2 hover:ring-rose-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FFC43D]"
                 aria-label="User Account Menu"
-                title={isAuthenticated ? `${user.fullName} (${user.role})` : 'Account Menu'}
+                title={`${user.fullName} (${user.role})`}
               >
                 <ImageWithFallback
                   src={user.avatarUrl}
                   alt={`Profile photo of ${user.fullName}`}
                   fallbackTitle={user.fullName}
-                  className={`w-8 h-8 rounded-full object-cover border shrink-0 ${
-                    isAstrology ? 'border-[#FFC43D]' : 'border-rose-200'
-                  }`}
+                  className="w-8 h-8 rounded-full object-cover border border-rose-200 shrink-0"
                 />
               </button>
 
-              {/* User Dropdown Menu */}
               {isUserMenuOpen && (
                 <>
-                  <div 
-                    className="fixed inset-0 z-40" 
+                  <div
+                    className="fixed inset-0 z-40"
                     onClick={() => setIsUserMenuOpen(false)}
                   />
-                  <div 
+                  <div
                     role="menu"
                     aria-label="Account menu"
-                    className={`absolute right-0 mt-2 w-64 rounded-xl bg-white border shadow-xl py-3 px-3 z-50 animate-in fade-in slide-in-from-top-2 text-xs ${
-                      isAstrology ? 'border-[#FFE5A3]' : 'border-neutral-200'
-                    }`}
-                    onClick={e => e.stopPropagation()}
+                    className="absolute right-0 mt-2 w-64 rounded-xl bg-white border border-neutral-200 shadow-xl py-3 px-3 z-50 animate-in fade-in slide-in-from-top-2 text-xs"
+                    onClick={(e) => e.stopPropagation()}
                   >
-                    {isAuthenticated ? (
-                      <>
-                        <div className="pb-2.5 mb-2 border-b border-neutral-100 flex items-center justify-between">
-                          <div className="min-w-0 pr-2">
-                            <p className="font-semibold text-neutral-900 truncate">{user.fullName}</p>
-                            <p className="text-[11px] text-neutral-500 truncate">{user.email}</p>
-                          </div>
-                          <span className={`text-[10px] font-bold px-2 py-0.5 rounded capitalize shrink-0 ${
-                            user.role === 'astrologer' || isAstrology
-                              ? 'bg-[#FFF6DF] text-[#85420E] border border-[#FFC43D]/50'
-                              : user.role === 'admin'
-                              ? 'bg-neutral-800 text-white'
-                              : 'bg-rose-50 text-[#BB0647]'
-                          }`}>
-                            {user.role}
-                          </span>
-                        </div>
-
-                        {/* Navigation shortcut */}
-                        <div className="space-y-1 py-1">
-                          <button
-                            role="menuitem"
-                            type="button"
-                            onClick={() => {
-                              setIsUserMenuOpen(false);
-                              if (isAstrology) {
-                                setCurrentTab('astro_account');
-                              } else {
-                                setCurrentTab('account');
-                              }
-                              window.scrollTo({ top: 0, behavior: 'smooth' });
-                            }}
-                            className={`w-full text-left px-2.5 py-2 rounded-lg font-semibold flex items-center justify-between cursor-pointer transition-colors ${
-                              isAstrology
-                                ? isAstroAccountActive
-                                  ? 'bg-[#FFF6DF] text-[#85420E] border border-[#FFC43D]/50'
-                                  : 'text-neutral-800 hover:bg-[#FFF6DF] hover:text-[#85420E]'
-                                : 'text-neutral-700 hover:bg-neutral-100'
-                            }`}
-                          >
-                            <span>👤 {isAstrology ? 'My Account' : 'My Account Settings'}</span>
-                            <span className={isAstrology ? 'text-[#85420E]' : 'text-neutral-400'}>→</span>
-                          </button>
-
-                          {isAstrology && (
-                            <>
-                              <button
-                                role="menuitem"
-                                type="button"
-                                onClick={() => {
-                                  setIsUserMenuOpen(false);
-                                  setAstroAccountSubTab('consultations');
-                                  setCurrentTab('astro_account');
-                                  window.scrollTo({ top: 0, behavior: 'smooth' });
-                                }}
-                                className="w-full text-left px-2.5 py-1.5 rounded-lg text-neutral-600 hover:bg-[#FFF6DF]/70 hover:text-[#85420E] font-medium flex items-center justify-between cursor-pointer transition-colors"
-                              >
-                                <span>🔮 My Consultations</span>
-                                <span className="text-neutral-400">→</span>
-                              </button>
-                              <button
-                                role="menuitem"
-                                type="button"
-                                onClick={() => {
-                                  setIsUserMenuOpen(false);
-                                  setAstroAccountSubTab('orders');
-                                  setCurrentTab('astro_account');
-                                  window.scrollTo({ top: 0, behavior: 'smooth' });
-                                }}
-                                className="w-full text-left px-2.5 py-1.5 rounded-lg text-neutral-600 hover:bg-[#FFF6DF]/70 hover:text-[#85420E] font-medium flex items-center justify-between cursor-pointer transition-colors"
-                              >
-                                <span>📦 Order History</span>
-                                <span className="text-neutral-400">→</span>
-                              </button>
-                            </>
-                          )}
-                        </div>
-
-                        {/* Switch Account & Log Out */}
-                        <div className="pt-2 mt-2 border-t border-neutral-100 space-y-1">
-                          {isAstrology && (
-                            <button
-                              role="menuitem"
-                              type="button"
-                              onClick={() => {
-                                setIsUserMenuOpen(false);
-                                openAuthModal('login');
-                              }}
-                              className="w-full text-left px-2.5 py-1.5 rounded-lg font-semibold cursor-pointer flex items-center justify-between transition-colors text-[#6B2B12] hover:bg-[#FFF6DF]"
-                            >
-                              <span>🔄 Switch Customer Account</span>
-                            </button>
-                          )}
-                          <button
-                            role="menuitem"
-                            type="button"
-                            onClick={() => {
-                              setIsUserMenuOpen(false);
-                              logout();
-                            }}
-                            className={`w-full text-left px-2.5 py-1.5 rounded-lg font-semibold cursor-pointer flex items-center justify-between transition-colors ${
-                              isAstrology
-                                ? 'text-[#85420E] hover:bg-[#FFF6DF]'
-                                : 'text-rose-600 hover:bg-rose-50'
-                            }`}
-                          >
-                            <span>🚪 Sign Out</span>
-                          </button>
-                        </div>
-                      </>
-                    ) : (
-                      <div className="space-y-2">
-                        <p className="text-[11px] text-neutral-500 px-1">Browsing as Guest</p>
-                        <button
-                          role="menuitem"
-                          type="button"
-                          onClick={() => {
-                            setIsUserMenuOpen(false);
-                            setCurrentTab('astro_account');
-                          }}
-                          className="w-full text-left px-2.5 py-2 rounded-lg text-neutral-800 hover:bg-[#FFF6DF] hover:text-[#85420E] font-semibold flex items-center justify-between cursor-pointer"
-                        >
-                          <span>👤 My Account</span>
-                          <span className="text-[#85420E]">→</span>
-                        </button>
-                        <div className="grid grid-cols-2 gap-2 pt-1 border-t border-neutral-100">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setIsUserMenuOpen(false);
-                              openAuthModal('login');
-                            }}
-                            className="py-1.5 px-2.5 text-xs font-semibold rounded-lg border border-[#85420E]/40 text-[#85420E] hover:bg-[#FFF6DF] cursor-pointer"
-                          >
-                            Sign In
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setIsUserMenuOpen(false);
-                              openAuthModal('signup');
-                            }}
-                            className="py-1.5 px-2.5 text-xs font-semibold rounded-lg bg-[#FFC43D] hover:bg-[#eab233] text-[#29252A] cursor-pointer"
-                          >
-                            Sign Up
-                          </button>
-                        </div>
+                    <div className="pb-2.5 mb-2 border-b border-neutral-100 flex items-center justify-between">
+                      <div className="min-w-0 pr-2">
+                        <p className="font-semibold text-neutral-900 truncate">{user.fullName}</p>
+                        <p className="text-[11px] text-neutral-500 truncate">{user.email}</p>
                       </div>
-                    )}
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded capitalize shrink-0 bg-rose-50 text-[#BB0647]">
+                        {user.role}
+                      </span>
+                    </div>
+
+                    <div className="space-y-1 py-1">
+                      <button
+                        role="menuitem"
+                        type="button"
+                        onClick={() => {
+                          setIsUserMenuOpen(false);
+                          setCurrentTab('account');
+                          window.scrollTo({ top: 0, behavior: 'smooth' });
+                        }}
+                        className="w-full text-left px-2.5 py-2 rounded-lg font-semibold flex items-center justify-between cursor-pointer transition-colors text-neutral-700 hover:bg-neutral-100"
+                      >
+                        <span>👤 My Account Settings</span>
+                        <span className="text-neutral-400">→</span>
+                      </button>
+                    </div>
+
+                    <div className="pt-2 mt-2 border-t border-neutral-100 space-y-1">
+                      <button
+                        role="menuitem"
+                        type="button"
+                        onClick={() => {
+                          setIsUserMenuOpen(false);
+                          logout();
+                        }}
+                        className="w-full text-left px-2.5 py-1.5 rounded-lg font-semibold cursor-pointer flex items-center justify-between transition-colors text-rose-600 hover:bg-rose-50"
+                      >
+                        <span>🚪 Sign Out</span>
+                      </button>
+                    </div>
                   </div>
                 </>
               )}
@@ -1529,82 +1583,155 @@ export const Navbar: React.FC = () => {
           )}
 
           <div className="pt-3 border-t border-neutral-200 text-xs text-neutral-600 space-y-2.5">
-            {!isAuthenticated ? (
+            {isAstrology ? (
+              !isAstroCustomerAuthenticated || !astroCustomer ? (
+                <div className="space-y-2">
+                  <p className="text-[11px] text-neutral-500">Astrology Customer Account</p>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMobileMenuOpen(false);
+                        openAstroAuthModal('login');
+                      }}
+                      className="py-2 px-3 text-xs font-semibold rounded-lg border text-center cursor-pointer border-[#85420E]/40 text-[#6B2B12] bg-[#FFF6DF]"
+                    >
+                      Login
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMobileMenuOpen(false);
+                        openAstroAuthModal('signup');
+                      }}
+                      className="py-2 px-3 text-xs font-bold rounded-lg text-center cursor-pointer shadow-2xs bg-[#FFC43D] text-[#3B180A] border border-[#D99B26]"
+                    >
+                      Sign Up
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <span className="truncate block">
+                        Signed in as <strong>{astroCustomer.full_name}</strong>
+                      </span>
+                    </div>
+                    <span className="font-bold text-[#6B2B12] tabular-nums shrink-0">
+                      ₹{Math.max(0, Number(astroCustomer.wallet_balance) || 0).toLocaleString('en-IN')}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMobileMenuOpen(false);
+                        setAstroAccountSubTab('profile');
+                        setCurrentTab('astro_account');
+                      }}
+                      className="text-xs text-[#6B2B12] font-bold hover:underline cursor-pointer"
+                    >
+                      My Profile
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMobileMenuOpen(false);
+                        setAstroAccountSubTab('consultations');
+                        setCurrentTab('astro_account');
+                      }}
+                      className="text-xs text-[#85420E] font-semibold hover:underline cursor-pointer"
+                    >
+                      Consultations
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMobileMenuOpen(false);
+                        setAstroAccountSubTab('wallet');
+                        setCurrentTab('astro_account');
+                      }}
+                      className="text-xs text-[#85420E] font-semibold hover:underline cursor-pointer"
+                    >
+                      Wallet
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMobileMenuOpen(false);
+                        setAstroAccountSubTab('orders');
+                        setCurrentTab('astro_account');
+                      }}
+                      className="text-xs text-[#85420E] font-semibold hover:underline cursor-pointer"
+                    >
+                      Orders
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        setIsMobileMenuOpen(false);
+                        await logoutAstroCustomer();
+                        setCurrentTab('astro_home');
+                      }}
+                      className="ml-auto text-[11px] font-bold hover:underline cursor-pointer text-red-700"
+                    >
+                      Logout
+                    </button>
+                  </div>
+                </>
+              )
+            ) : !isAuthenticated ? (
               <div className="space-y-2">
-                <p className="text-[11px] text-neutral-500">You are browsing as Guest</p>
+                <p className="text-[11px] text-neutral-500">Customer Account</p>
                 <div className="grid grid-cols-2 gap-2">
                   <button
+                    type="button"
                     onClick={() => {
                       setIsMobileMenuOpen(false);
                       openAuthModal('login');
                     }}
-                    className={`py-2 px-3 text-xs font-semibold rounded-lg border text-center cursor-pointer ${
-                      isAstrology
-                        ? 'border-[#85420E]/40 text-[#85420E] bg-[#FFF6DF]'
-                        : 'border-[#BB0647]/40 text-[#BB0647] bg-rose-50'
-                    }`}
+                    className="py-2 px-3 text-xs font-semibold rounded-lg border text-center cursor-pointer border-[#BB0647]/40 text-[#BB0647] bg-rose-50"
                   >
-                    Sign In
+                    Login
                   </button>
                   <button
+                    type="button"
                     onClick={() => {
                       setIsMobileMenuOpen(false);
                       openAuthModal('signup');
                     }}
-                    className={`py-2 px-3 text-xs font-semibold rounded-lg text-center cursor-pointer shadow-2xs ${
-                      isAstrology
-                        ? 'bg-[#FFC43D] text-[#29252A]'
-                        : 'bg-[#E90058] text-white'
-                    }`}
+                    className="py-2 px-3 text-xs font-bold rounded-lg text-center cursor-pointer shadow-2xs bg-[#E90058] text-white"
                   >
-                    Register
+                    Sign Up
                   </button>
                 </div>
               </div>
             ) : (
               <>
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <span>Signed in as <strong>{user.fullName}</strong></span>
-                    <span className="text-[10px] px-1.5 py-0.2 rounded bg-neutral-200 capitalize font-bold">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="truncate">Signed in as <strong>{user.fullName}</strong></span>
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-50 text-[#BB0647] font-bold shrink-0">
                       {user.role}
                     </span>
                   </div>
-                  {isAstrology ? (
-                    <span className="font-semibold text-[#85420E]">
-                      {user.astrologyConsultationMinutesRemaining} Mins
-                    </span>
-                  ) : (
-                    <span className="font-semibold text-[#BB0647]">
-                      {user.connectionMembership.requestAllowance - user.connectionMembership.requestsUsed} Left
-                    </span>
-                  )}
+                  <span className="font-semibold text-[#BB0647]">
+                    {user.connectionMembership.requestAllowance - user.connectionMembership.requestsUsed} Left
+                  </span>
                 </div>
 
-                <div className="flex items-center justify-between pt-1">
-                  {isAstrology && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setIsMobileMenuOpen(false);
-                        setCurrentTab('astro_account');
-                        window.scrollTo({ top: 0, behavior: 'smooth' });
-                      }}
-                      className="text-xs text-[#85420E] font-semibold hover:underline cursor-pointer"
-                    >
-                      👤 My Account →
-                    </button>
-                  )}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                   <button
+                    type="button"
                     onClick={() => {
                       setIsMobileMenuOpen(false);
                       logout();
                     }}
-                    className={`ml-auto text-[11px] font-semibold hover:underline cursor-pointer ${
-                      isAstrology ? 'text-[#85420E]' : 'text-rose-600'
-                    }`}
+                    className="ml-auto text-[11px] font-bold hover:underline cursor-pointer text-rose-600"
                   >
-                    Log Out
+                    Logout
                   </button>
                 </div>
               </>

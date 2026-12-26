@@ -1,9 +1,25 @@
-import { Router, Response } from 'express';
-import { asCleanString } from '../db/database';
+import { Router, Response, NextFunction } from 'express';
+import { asCleanString, escapeRegex } from '../db/database';
 import { ProductModel, OrderModel } from '../db/models';
 import { requireAdminAuth, logAdminAction, AuthenticatedAdminRequest } from '../auth/adminAuth';
+import { recordAstrologyCustomerActivity } from '../services/astrologyActivityService';
 
 export const adminAstrologyStoreRouter = Router();
+
+function requireAstrologyAdminRole(
+  req: AuthenticatedAdminRequest,
+  res: Response,
+  next: NextFunction
+): void {
+  const role = req.admin?.role;
+  if (role !== 'super_admin' && role !== 'admin') {
+    res.status(403).json({
+      error: 'Forbidden: Admin or Super Admin role required for Astrology Store management.',
+    });
+    return;
+  }
+  next();
+}
 
 // GET /api/admin/astrology-store/products
 adminAstrologyStoreRouter.get('/products', requireAdminAuth, async (_req: AuthenticatedAdminRequest, res: Response): Promise<void> => {
@@ -131,9 +147,40 @@ adminAstrologyStoreRouter.delete('/products/:id', requireAdminAuth, async (req: 
 });
 
 // GET /api/admin/astrology-store/orders
-adminAstrologyStoreRouter.get('/orders', requireAdminAuth, async (_req: AuthenticatedAdminRequest, res: Response): Promise<void> => {
+adminAstrologyStoreRouter.get('/orders', requireAdminAuth, requireAstrologyAdminRole, async (req: AuthenticatedAdminRequest, res: Response): Promise<void> => {
   try {
-    const raw = await OrderModel.find({ store_type: 'astrology' })
+    const search = asCleanString(req.query.search);
+    const status = asCleanString(req.query.status);
+    const paymentStatus = asCleanString(req.query.paymentStatus);
+    const dateFrom = asCleanString(req.query.dateFrom);
+    const dateTo = asCleanString(req.query.dateTo);
+
+    const filter: Record<string, unknown> = { store_type: 'astrology' };
+    if (status && status !== 'all') {
+      filter.order_status = status;
+    }
+    if (paymentStatus && paymentStatus !== 'all') {
+      filter.payment_status = paymentStatus;
+    }
+    if (dateFrom || dateTo) {
+      const range: Record<string, string> = {};
+      if (dateFrom) range.$gte = new Date(`${dateFrom.slice(0, 10)}T00:00:00.000Z`).toISOString();
+      if (dateTo) range.$lte = new Date(`${dateTo.slice(0, 10)}T23:59:59.999Z`).toISOString();
+      filter.created_at = range;
+    }
+    if (search) {
+      const rx = new RegExp(escapeRegex(search), 'i');
+      filter.$or = [
+        { id: rx },
+        { customer_id: rx },
+        { customer_name: rx },
+        { customer_email: rx },
+        { customer_phone: rx },
+        { tracking_number: rx },
+      ];
+    }
+
+    const raw = await OrderModel.find(filter)
       .sort({ created_at: -1 })
       .select('-_id')
       .lean();
@@ -142,10 +189,20 @@ adminAstrologyStoreRouter.get('/orders', requireAdminAuth, async (_req: Authenti
       items: Array.isArray(o.items) ? o.items : [],
       orderDate: o.created_at,
       status: o.order_status,
-      totalAmount: o.total_amount,
+      orderStatus: o.order_status,
+      deliveryStatus: o.delivery_status || o.order_status,
+      subtotal: Number(o.subtotal ?? o.total_amount ?? 0),
+      discountAmount: Number(o.discount_amount ?? 0),
+      shippingFee: Number(o.shipping_fee ?? 0),
+      totalAmount: Number(o.total_amount ?? 0),
       shippingAddress: o.delivery_address,
       trackingNumber: o.tracking_number,
+      shippingCarrier: o.shipping_carrier || null,
+      estimatedDelivery: o.estimated_delivery || null,
+      statusTimeline: Array.isArray(o.status_timeline) ? o.status_timeline : [],
+      customerId: o.customer_id || null,
       customerName: o.customer_name,
+      customerEmail: o.customer_email || null,
       customerPhone: o.customer_phone,
       paymentStatus: o.payment_status,
     }));
@@ -157,7 +214,7 @@ adminAstrologyStoreRouter.get('/orders', requireAdminAuth, async (_req: Authenti
 });
 
 // PATCH /api/admin/astrology-store/orders/:id/status
-adminAstrologyStoreRouter.patch('/orders/:id/status', requireAdminAuth, async (req: AuthenticatedAdminRequest, res: Response): Promise<void> => {
+adminAstrologyStoreRouter.patch('/orders/:id/status', requireAdminAuth, requireAstrologyAdminRole, async (req: AuthenticatedAdminRequest, res: Response): Promise<void> => {
   try {
     const id = asCleanString(req.params.id);
     if (!id) {
@@ -165,27 +222,133 @@ adminAstrologyStoreRouter.patch('/orders/:id/status', requireAdminAuth, async (r
       return;
     }
 
-    const status = asCleanString(req.body?.status);
+    const status = asCleanString(req.body?.status) || asCleanString(req.body?.orderStatus);
     const paymentStatus = asCleanString(req.body?.paymentStatus);
+    const trackingNumber =
+      req.body?.trackingNumber !== undefined ? asCleanString(req.body.trackingNumber) : undefined;
+    const shippingCarrier =
+      req.body?.shippingCarrier !== undefined ? asCleanString(req.body.shippingCarrier) : undefined;
+    const estimatedDelivery =
+      req.body?.estimatedDelivery !== undefined ? asCleanString(req.body.estimatedDelivery) : undefined;
+    const deliveryStatus =
+      req.body?.deliveryStatus !== undefined ? asCleanString(req.body.deliveryStatus) : undefined;
+    const note = asCleanString(req.body?.note);
 
-    const validStatuses = ['Processing', 'Shipped', 'Delivered', 'Cancelled', 'Returned'];
+    const validStatuses = ['Pending', 'Confirmed', 'Processing', 'Packed', 'Shipped', 'Out for Delivery', 'Delivered', 'Cancelled', 'Returned'];
     if (status && !validStatuses.includes(status)) {
       res.status(400).json({ error: `Invalid status. Must be one of: ${validStatuses.join(', ')}` });
       return;
     }
 
-    const updateSet: Record<string, unknown> = { updated_at: new Date().toISOString() };
-    if (status) updateSet.order_status = status;
-    if (paymentStatus) updateSet.payment_status = paymentStatus;
+    const validPaymentStatuses = ['Paid', 'Pending Payment', 'Pending', 'Failed', 'Refunded', 'Cancelled'];
+    if (paymentStatus && !validPaymentStatuses.includes(paymentStatus)) {
+      res.status(400).json({ error: `Invalid paymentStatus. Must be one of: ${validPaymentStatuses.join(', ')}` });
+      return;
+    }
 
-    await OrderModel.updateOne({ id, store_type: 'astrology' }, { $set: updateSet });
+    const existing = await OrderModel.findOne({ id, store_type: 'astrology' }).select('-_id').lean();
+    if (!existing) {
+      res.status(404).json({ error: 'Astrology Store order not found' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const updateSet: Record<string, unknown> = { updated_at: nowIso };
+    if (status) {
+      updateSet.order_status = status;
+      if (!deliveryStatus) {
+        updateSet.delivery_status = status;
+      }
+    }
+    if (deliveryStatus) updateSet.delivery_status = deliveryStatus;
+    if (paymentStatus) updateSet.payment_status = paymentStatus;
+    if (trackingNumber !== undefined) updateSet.tracking_number = trackingNumber || existing.tracking_number;
+    if (shippingCarrier !== undefined) updateSet.shipping_carrier = shippingCarrier || null;
+    if (estimatedDelivery !== undefined) updateSet.estimated_delivery = estimatedDelivery || null;
+
+    const currentTimeline = Array.isArray(existing.status_timeline) ? [...existing.status_timeline] : [];
+    const timelineEntry = {
+      status: status || deliveryStatus || (paymentStatus ? `Payment: ${paymentStatus}` : 'Tracking Updated'),
+      timestamp: nowIso,
+      note:
+        note ||
+        [
+          status && status !== existing.order_status ? `Order status changed to ${status}` : null,
+          paymentStatus && paymentStatus !== existing.payment_status ? `Payment marked ${paymentStatus}` : null,
+          trackingNumber && trackingNumber !== existing.tracking_number ? `Tracking #${trackingNumber}` : null,
+          shippingCarrier && shippingCarrier !== existing.shipping_carrier ? `Carrier: ${shippingCarrier}` : null,
+        ]
+          .filter(Boolean)
+          .join(' · ') ||
+        'Order details updated by Admin.',
+    };
+    currentTimeline.push(timelineEntry);
+    updateSet.status_timeline = currentTimeline;
+
+    const updated = await OrderModel.findOneAndUpdate(
+      { id, store_type: 'astrology' },
+      { $set: updateSet },
+      { new: true }
+    )
+      .select('-_id')
+      .lean();
+
+    if (existing.customer_id && existing.customer_id.startsWith('astro_cust_')) {
+      void recordAstrologyCustomerActivity({
+        customerId: existing.customer_id,
+        eventType: 'order_status_updated',
+        title: `Order ${id} updated${status ? ` to ${status}` : ''}`,
+        description: timelineEntry.note,
+        referenceType: 'order',
+        referenceId: id,
+        actorRole: 'admin',
+        metadata: {
+          previousStatus: existing.order_status,
+          newStatus: status || existing.order_status,
+          paymentStatus: paymentStatus || existing.payment_status,
+          trackingNumber: trackingNumber ?? existing.tracking_number,
+        },
+        createdAt: nowIso,
+      });
+    }
 
     await logAdminAction(req.admin!.id, req.admin!.email, 'UPDATE_ASTROLOGY_ORDER_STATUS', 'order', id, {
       status,
       paymentStatus,
+      trackingNumber,
+      shippingCarrier,
+      estimatedDelivery,
+      note,
     });
 
-    res.json({ success: true, message: 'Astrology order status updated' });
+    res.json({
+      success: true,
+      message: 'Astrology order updated successfully',
+      order: updated
+        ? {
+            ...updated,
+            items: Array.isArray(updated.items) ? updated.items : [],
+            orderDate: updated.created_at,
+            status: updated.order_status,
+            orderStatus: updated.order_status,
+            deliveryStatus: updated.delivery_status || updated.order_status,
+            subtotal: Number(updated.subtotal ?? updated.total_amount ?? 0),
+            discountAmount: Number(updated.discount_amount ?? 0),
+            shippingFee: Number(updated.shipping_fee ?? 0),
+            totalAmount: Number(updated.total_amount ?? 0),
+            shippingAddress: updated.delivery_address,
+            trackingNumber: updated.tracking_number,
+            shippingCarrier: updated.shipping_carrier || null,
+            estimatedDelivery: updated.estimated_delivery || null,
+            statusTimeline: Array.isArray(updated.status_timeline) ? updated.status_timeline : [],
+            customerId: updated.customer_id || null,
+            customerName: updated.customer_name,
+            customerEmail: updated.customer_email || null,
+            customerPhone: updated.customer_phone,
+            paymentStatus: updated.payment_status,
+          }
+        : undefined,
+    });
   } catch (error) {
     console.error('Failed to update astrology order status:', error);
     res.status(500).json({ error: 'Failed to update order status' });

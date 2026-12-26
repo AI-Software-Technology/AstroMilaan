@@ -1,7 +1,8 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   X,
   MessageSquare,
+  Phone,
   Video,
   Calendar,
   Clock,
@@ -12,8 +13,11 @@ import {
   BadgeCheck,
   ShieldCheck,
   Star,
+  Loader2,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
+import { useAstrologyAuth } from '../../context/AstrologyAuthContext';
+import { astrologyCustomerApi } from '../../services/astrologyCustomerApi';
 import { ImageWithFallback } from '../common/ImageWithFallback';
 
 const AVAILABLE_TIME_SLOTS = [
@@ -26,69 +30,120 @@ const AVAILABLE_TIME_SLOTS = [
 
 const DURATION_OPTIONS = [15, 30, 60] as const;
 
+function getDefaultBookingDate(): string {
+  const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000);
+  const y = tomorrow.getFullYear();
+  const m = String(tomorrow.getMonth() + 1).padStart(2, '0');
+  const d = String(tomorrow.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
 export const BookAstrologySessionModal: React.FC = () => {
   const {
     bookSessionModal,
     closeBookSessionModal,
-    confirmSessionBooking,
-    user,
     setCurrentTab,
+    setAstroAccountSubTab,
+    showToast,
   } = useApp();
+  const {
+    customer: astroCustomer,
+    openAuthModal: openAstroAuthModal,
+  } = useAstrologyAuth();
 
   const [step, setStep] = useState<'options' | 'details' | 'review'>('options');
-  const [selectedType, setSelectedType] = useState<'chat' | 'video'>('video');
+  const [selectedType, setSelectedType] = useState<'chat' | 'audio' | 'video'>('video');
   const [selectedDuration, setSelectedDuration] = useState<number>(30);
-  const [selectedDate, setSelectedDate] = useState<string>('2026-10-24');
+  const [selectedDate, setSelectedDate] = useState<string>(() => getDefaultBookingDate());
   const [selectedSlot, setSelectedSlot] = useState<string>('11:30 AM - 12:00 PM');
+
+  // Birth Details state — pre-filled strictly from authenticated Astrology Customer profile
+  const [clientName, setClientName] = useState('');
+  const [dob, setDob] = useState('');
+  const [tob, setTob] = useState('');
+  const [pob, setPob] = useState('');
+  const [topic, setTopic] = useState('');
+  const [detailsError, setDetailsError] = useState<string | null>(null);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const submitLockRef = useRef(false);
 
   useEffect(() => {
     if (bookSessionModal.isOpen) {
       setStep('options');
       setDetailsError(null);
+      setSubmitError(null);
+      setSelectedDate(getDefaultBookingDate());
       if (bookSessionModal.defaultType) {
         setSelectedType(bookSessionModal.defaultType);
       }
+      if (astroCustomer) {
+        setClientName(astroCustomer.full_name || '');
+        setDob(astroCustomer.birth_date || astroCustomer.date_of_birth || '');
+        setTob(astroCustomer.birth_time || '');
+        const fallbackPlace = [
+          astroCustomer.birth_city || astroCustomer.city,
+          astroCustomer.birth_state || astroCustomer.state,
+          astroCustomer.birth_country || astroCustomer.country,
+        ]
+          .filter(Boolean)
+          .join(', ');
+        setPob(astroCustomer.birth_place || fallbackPlace || '');
+      } else {
+        setClientName('');
+        setDob('');
+        setTob('');
+        setPob('');
+      }
     }
-  }, [bookSessionModal.isOpen, bookSessionModal.defaultType, bookSessionModal.astrologer?.id]);
+  }, [
+    bookSessionModal.isOpen,
+    bookSessionModal.defaultType,
+    bookSessionModal.astrologer?.id,
+    astroCustomer,
+  ]);
 
   // Close modal on Escape key
   useEffect(() => {
     if (!bookSessionModal.isOpen) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !isSubmitting) {
         closeBookSessionModal();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [bookSessionModal.isOpen, closeBookSessionModal]);
-
-  // Birth Details state
-  const [clientName, setClientName] = useState(user.fullName || 'Arjun Mehra');
-  const [dob, setDob] = useState(user.birthDetails?.dob || '1995-08-24');
-  const [tob, setTob] = useState(user.birthDetails?.time || '06:45 AM');
-  const [pob, setPob] = useState(user.birthDetails?.place || 'Mumbai, Maharashtra, India');
-  const [topic, setTopic] = useState(
-    'Career transitions, partnership timing, and general transit clarity'
-  );
-  const [detailsError, setDetailsError] = useState<string | null>(null);
-  const [isSubmitting, setIsSubmitting] = useState(false);
+  }, [bookSessionModal.isOpen, closeBookSessionModal, isSubmitting]);
 
   if (!bookSessionModal.isOpen || !bookSessionModal.astrologer) return null;
 
   const a = bookSessionModal.astrologer;
+  const audioRate = a.audioRatePerMinute ?? a.chatRatePerMinute;
 
-  // Calculate simulated fee based on duration and per-minute rate
-  const ratePerMinute = selectedType === 'video' ? a.videoRatePerMinute : a.chatRatePerMinute;
+  // Displayed estimate mirrors the authoritative server-side fee formula exactly
+  const ratePerMinute =
+    selectedType === 'video'
+      ? a.videoRatePerMinute
+      : selectedType === 'audio'
+        ? audioRate
+        : a.chatRatePerMinute;
   const rawFee = ratePerMinute * selectedDuration;
-  // Apply a discount for longer packages
   const calculatedFee =
     selectedDuration === 60
       ? Math.round(rawFee * 0.85)
       : selectedDuration === 30
         ? Math.round(rawFee * 0.9)
-        : rawFee;
+        : Math.round(rawFee);
   const packageSavings = Math.max(0, rawFee - calculatedFee);
+
+  const selectedTypeLabel =
+    selectedType === 'video'
+      ? '1-on-1 HD Video Call'
+      : selectedType === 'audio'
+        ? 'Private Audio Call'
+        : 'Private Text Chat';
+  const selectedTypeShort =
+    selectedType === 'video' ? 'Video' : selectedType === 'audio' ? 'Audio' : 'Chat';
 
   const stepIndex = step === 'options' ? 0 : step === 'details' ? 1 : 2;
 
@@ -100,7 +155,8 @@ export const BookAstrologySessionModal: React.FC = () => {
 
   const handleProceedToReview = () => {
     setDetailsError(null);
-    if (!clientName.trim()) {
+    setSubmitError(null);
+    if (!clientName.trim() || clientName.trim().length < 2) {
       setDetailsError('Please enter the client full name.');
       return;
     }
@@ -115,17 +171,25 @@ export const BookAstrologySessionModal: React.FC = () => {
     setStep('review');
   };
 
-  const handleConfirm = () => {
-    if (isSubmitting) return;
+  const handleConfirm = async () => {
+    if (submitLockRef.current || isSubmitting) return;
+    setSubmitError(null);
+
+    if (!astroCustomer) {
+      setSubmitError('Please sign in to your Astrology Customer account to confirm this booking.');
+      openAstroAuthModal('login');
+      return;
+    }
+
+    submitLockRef.current = true;
     setIsSubmitting(true);
     try {
-      confirmSessionBooking({
+      const res = await astrologyCustomerApi.createConsultation({
         astrologerId: a.id,
         type: selectedType,
-        date: selectedDate,
-        timeSlot: selectedSlot,
+        scheduledDate: selectedDate,
+        scheduledTimeSlot: selectedSlot,
         durationMinutes: selectedDuration,
-        fee: calculatedFee,
         birthDetails: {
           name: clientName.trim(),
           dob,
@@ -133,9 +197,27 @@ export const BookAstrologySessionModal: React.FC = () => {
           place: pob.trim(),
           topic: topic.trim() || 'General astrological guidance',
         },
+        notes: topic.trim() || null,
       });
+
+      window.dispatchEvent(
+        new CustomEvent('astrology:consultations-updated', { detail: { consultation: res.consultation } })
+      );
+      showToast(
+        `Consultation booked with ${a.name} (ID: ${res.consultation.id}).`,
+        'success'
+      );
+      closeBookSessionModal();
+      setAstroAccountSubTab('consultations');
       setCurrentTab('my_consultations');
+    } catch (err: unknown) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : 'Unable to confirm consultation booking right now. Please try again.';
+      setSubmitError(message);
     } finally {
+      submitLockRef.current = false;
       setIsSubmitting(false);
     }
   };
@@ -261,20 +343,20 @@ export const BookAstrologySessionModal: React.FC = () => {
                   </label>
                   <span className="text-[11px] text-[#7A5B47]">Choose your preferred format</span>
                 </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <button
                     type="button"
                     onClick={() => setSelectedType('chat')}
-                    className={`relative p-4 rounded-xl border text-left transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FFC43D] ${
+                    className={`relative p-3.5 rounded-xl border text-left transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FFC43D] ${
                       selectedType === 'chat'
                         ? 'border-[#6B2B12] bg-[#FFF6DF] ring-2 ring-[#FFC43D]/60 shadow-xs'
                         : 'border-[#E6D3B1] bg-[#FFFDF7] hover:border-[#C9A66B]'
                     }`}
                   >
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="flex items-center gap-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-2.5 min-w-0">
                         <div
-                          className={`w-10 h-10 rounded-lg flex items-center justify-center shrink-0 ${
+                          className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${
                             selectedType === 'chat'
                               ? 'bg-[#6B2B12] text-[#FFC43D]'
                               : 'bg-[#FFF6DF] text-[#6B2B12] border border-[#E6D3B1]'
@@ -282,23 +364,64 @@ export const BookAstrologySessionModal: React.FC = () => {
                         >
                           <MessageSquare className="w-4 h-4" />
                         </div>
-                        <div>
-                          <span className="font-semibold text-sm text-[#3B180A] block">
-                            Private Text Chat
+                        <div className="min-w-0">
+                          <span className="font-semibold text-xs sm:text-sm text-[#3B180A] block truncate">
+                            Text Chat
                           </span>
-                          <span className="text-xs text-[#6B4A35] tabular-nums">
-                            ₹{a.chatRatePerMinute}/min demo rate
+                          <span className="text-[11px] text-[#6B4A35] tabular-nums">
+                            ₹{a.chatRatePerMinute}/min
                           </span>
                         </div>
                       </div>
                       <span
-                        className={`w-5 h-5 rounded-full flex items-center justify-center border shrink-0 mt-0.5 ${
+                        className={`w-4 h-4 rounded-full flex items-center justify-center border shrink-0 mt-0.5 ${
                           selectedType === 'chat'
                             ? 'bg-[#6B2B12] border-[#6B2B12] text-[#FFC43D]'
                             : 'border-[#D5B98A] bg-white'
                         }`}
                       >
-                        {selectedType === 'chat' && <Check className="w-3 h-3 stroke-[2.5]" />}
+                        {selectedType === 'chat' && <Check className="w-2.5 h-2.5 stroke-[3]" />}
+                      </span>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setSelectedType('audio')}
+                    className={`relative p-3.5 rounded-xl border text-left transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FFC43D] ${
+                      selectedType === 'audio'
+                        ? 'border-[#6B2B12] bg-[#FFF6DF] ring-2 ring-[#FFC43D]/60 shadow-xs'
+                        : 'border-[#E6D3B1] bg-[#FFFDF7] hover:border-[#C9A66B]'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div
+                          className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${
+                            selectedType === 'audio'
+                              ? 'bg-[#6B2B12] text-[#FFC43D]'
+                              : 'bg-[#FFF6DF] text-[#6B2B12] border border-[#E6D3B1]'
+                          }`}
+                        >
+                          <Phone className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <span className="font-semibold text-xs sm:text-sm text-[#3B180A] block truncate">
+                            Audio Call
+                          </span>
+                          <span className="text-[11px] text-[#6B4A35] tabular-nums">
+                            ₹{audioRate}/min
+                          </span>
+                        </div>
+                      </div>
+                      <span
+                        className={`w-4 h-4 rounded-full flex items-center justify-center border shrink-0 mt-0.5 ${
+                          selectedType === 'audio'
+                            ? 'bg-[#6B2B12] border-[#6B2B12] text-[#FFC43D]'
+                            : 'border-[#D5B98A] bg-white'
+                        }`}
+                      >
+                        {selectedType === 'audio' && <Check className="w-2.5 h-2.5 stroke-[3]" />}
                       </span>
                     </div>
                   </button>
@@ -306,16 +429,16 @@ export const BookAstrologySessionModal: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => setSelectedType('video')}
-                    className={`relative p-4 rounded-xl border text-left transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FFC43D] ${
+                    className={`relative p-3.5 rounded-xl border text-left transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FFC43D] ${
                       selectedType === 'video'
                         ? 'border-[#6B2B12] bg-[#FFF6DF] ring-2 ring-[#FFC43D]/60 shadow-xs'
                         : 'border-[#E6D3B1] bg-[#FFFDF7] hover:border-[#C9A66B]'
                     }`}
                   >
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="flex items-center gap-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-2.5 min-w-0">
                         <div
-                          className={`w-10 h-10 rounded-lg flex items-center justify-center shrink-0 ${
+                          className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${
                             selectedType === 'video'
                               ? 'bg-[#6B2B12] text-[#FFC43D]'
                               : 'bg-[#FFF6DF] text-[#6B2B12] border border-[#E6D3B1]'
@@ -323,23 +446,23 @@ export const BookAstrologySessionModal: React.FC = () => {
                         >
                           <Video className="w-4 h-4" />
                         </div>
-                        <div>
-                          <span className="font-semibold text-sm text-[#3B180A] block">
-                            1-on-1 HD Video Call
+                        <div className="min-w-0">
+                          <span className="font-semibold text-xs sm:text-sm text-[#3B180A] block truncate">
+                            Video Call
                           </span>
-                          <span className="text-xs text-[#6B4A35] tabular-nums">
-                            ₹{a.videoRatePerMinute}/min demo rate
+                          <span className="text-[11px] text-[#6B4A35] tabular-nums">
+                            ₹{a.videoRatePerMinute}/min
                           </span>
                         </div>
                       </div>
                       <span
-                        className={`w-5 h-5 rounded-full flex items-center justify-center border shrink-0 mt-0.5 ${
+                        className={`w-4 h-4 rounded-full flex items-center justify-center border shrink-0 mt-0.5 ${
                           selectedType === 'video'
                             ? 'bg-[#6B2B12] border-[#6B2B12] text-[#FFC43D]'
                             : 'border-[#D5B98A] bg-white'
                         }`}
                       >
-                        {selectedType === 'video' && <Check className="w-3 h-3 stroke-[2.5]" />}
+                        {selectedType === 'video' && <Check className="w-2.5 h-2.5 stroke-[3]" />}
                       </span>
                     </div>
                   </button>
@@ -565,10 +688,12 @@ export const BookAstrologySessionModal: React.FC = () => {
                   <div className="inline-flex items-center gap-1.5 text-xs font-bold text-[#6B2B12]">
                     {selectedType === 'video' ? (
                       <Video className="w-3.5 h-3.5 text-[#85420E]" />
+                    ) : selectedType === 'audio' ? (
+                      <Phone className="w-3.5 h-3.5 text-[#85420E]" />
                     ) : (
                       <MessageSquare className="w-3.5 h-3.5 text-[#85420E]" />
                     )}
-                    <span>{selectedType === 'video' ? '1-on-1 HD Video Call' : 'Private Text Chat'}</span>
+                    <span>{selectedTypeLabel}</span>
                   </div>
                 </div>
 
@@ -630,7 +755,7 @@ export const BookAstrologySessionModal: React.FC = () => {
                     )}
                     <div className="pt-2 border-t border-[#E6D3B1]/80 flex items-center justify-between">
                       <span className="text-sm font-bold text-[#3B180A]">
-                        Total Consultation Fee (Demo)
+                        Total Consultation Fee
                       </span>
                       <span className="text-xl font-bold text-[#6B2B12] tabular-nums">
                         ₹{calculatedFee.toLocaleString()}
@@ -640,13 +765,41 @@ export const BookAstrologySessionModal: React.FC = () => {
                 </div>
               </div>
 
-              {/* Simulation Notice */}
+              {!astroCustomer && (
+                <div
+                  role="alert"
+                  className="p-3.5 bg-amber-50 border border-amber-300 text-amber-900 rounded-xl text-xs flex items-center justify-between gap-3"
+                >
+                  <div className="flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0 text-amber-700" />
+                    <span>Sign in to your Astrology Customer account to save this booking.</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => openAstroAuthModal('login')}
+                    className="px-3 py-1.5 rounded-lg bg-[#6B2B12] text-white font-semibold shrink-0 cursor-pointer"
+                  >
+                    Sign In
+                  </button>
+                </div>
+              )}
+
+              {submitError && (
+                <div
+                  role="alert"
+                  data-testid="booking-submit-error"
+                  className="p-3.5 bg-rose-50 border border-rose-200 text-rose-800 rounded-xl text-xs font-medium flex items-center gap-2.5"
+                >
+                  <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
+                  <span>{submitError}</span>
+                </div>
+              )}
+
+              {/* Account Booking Notice */}
               <div className="p-3.5 bg-[#FFFDF7] border border-[#E6D3B1] rounded-xl text-xs text-[#6B4A35] flex items-start gap-2.5 leading-relaxed">
                 <ShieldCheck className="w-4 h-4 text-[#85420E] shrink-0 mt-0.5" />
                 <p>
-                  <strong className="text-[#6B2B12]">Demo Mode Notice:</strong> No real payments are
-                  processed. This demo appointment will immediately appear in your{' '}
-                  <em>My Consultations</em> view with session launch controls.
+                  <strong className="text-[#6B2B12]">Booking Confirmation:</strong> This booking is saved directly under your Astrology Customer account with authoritative fee calculation and status <em>Pending</em> payment.
                 </p>
               </div>
             </div>
@@ -666,7 +819,7 @@ export const BookAstrologySessionModal: React.FC = () => {
                     ₹{calculatedFee.toLocaleString()}
                   </span>
                   <span className="text-xs text-[#6B4A35] truncate">
-                    {selectedDuration}m · {selectedType === 'video' ? 'Video' : 'Chat'}
+                    {selectedDuration}m · {selectedTypeShort}
                   </span>
                 </div>
               </div>
@@ -712,14 +865,19 @@ export const BookAstrologySessionModal: React.FC = () => {
                 type="button"
                 disabled={isSubmitting}
                 onClick={handleConfirm}
+                data-testid="confirm-booking-btn"
                 className={`inline-flex items-center justify-center gap-2 px-5 py-2.5 min-h-[42px] rounded-xl text-xs sm:text-sm font-semibold shadow-xs transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FFC43D] ${
                   isSubmitting
                     ? 'bg-[#D8C6A8] text-[#7A5B47] cursor-not-allowed'
                     : 'bg-[#6B2B12] hover:bg-[#54210D] text-[#FFFDF7] cursor-pointer'
                 }`}
               >
-                <Check className="w-4 h-4" />
-                <span>{isSubmitting ? 'Booking Demo Session...' : 'Confirm Demo Booking'}</span>
+                {isSubmitting ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Check className="w-4 h-4" />
+                )}
+                <span>{isSubmitting ? 'Confirming Booking...' : 'Confirm Booking'}</span>
               </button>
             </>
           )}

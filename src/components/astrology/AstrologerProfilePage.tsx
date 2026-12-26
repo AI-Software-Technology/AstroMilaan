@@ -683,6 +683,12 @@ export const AstrologerProfilePage: React.FC<AstrologerProfilePageProps> = ({
                     )}
                   </div>
 
+                  {astrologer.title && (
+                    <p className="text-xs sm:text-sm font-semibold text-[#85420E]">
+                      {astrologer.title}
+                    </p>
+                  )}
+
                   {/* Expertise & Languages Lines */}
                   <div className="space-y-1.5 text-xs sm:text-sm text-[#4E2F1E]">
                     {expertiseList.length > 0 && (

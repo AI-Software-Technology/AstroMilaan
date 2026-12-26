@@ -68,6 +68,9 @@ async function request<T>(
   if (!headers.has('Content-Type') && options.body && typeof options.body === 'string') {
     headers.set('Content-Type', 'application/json');
   }
+  if (!headers.has('X-Requested-With')) {
+    headers.set('X-Requested-With', 'XMLHttpRequest');
+  }
 
   if (authScope === 'admin') {
     const adminToken = getStoredAdminToken();
@@ -81,7 +84,11 @@ async function request<T>(
     }
   }
 
-  const response = await fetch(url, { ...options, headers });
+  const response = await fetch(url, {
+    ...options,
+    headers,
+    credentials: options.credentials ?? 'include',
+  });
   
   if (!response.ok) {
     let errorMsg = `Request failed (${response.status})`;
@@ -101,34 +108,311 @@ async function request<T>(
   return response.json() as Promise<T>;
 }
 
+export interface SafeCustomerBirthCoordinates {
+  status: 'CALCULATED' | 'PENDING';
+  latitude: number | null;
+  longitude: number | null;
+  timezone: string | null;
+  timezoneOffset: number | null;
+  moonSignRashi: string | null;
+  moonSignSanskrit: string | null;
+  moonSignEnglish: string | null;
+  nakshatra: string | null;
+  nakshatraPada: number | null;
+  ascendantLagna: string | null;
+  ayanamshaSystem: string | null;
+  ayanamshaValueDeg: number | null;
+  calculatedAt: string | null;
+}
+
+export interface SafeCustomerProfile {
+  id: string;
+  fullName: string;
+  mobile: string;
+  phone: string;
+  email: string;
+  role: 'CUSTOMER';
+  accountStatus: 'ACTIVE' | 'INACTIVE';
+  mobileVerified: boolean;
+  emailVerified: boolean;
+  profileCompleted: boolean;
+  profileCompletionPercent: number;
+  registrationSource: string;
+  walletBalance: number;
+  profilePhotoUrl?: string | null;
+  gender?: 'Male' | 'Female' | 'Other' | null;
+  dateOfBirth?: string | null;
+  timeOfBirth?: string | null;
+  placeOfBirth?: string | null;
+  birthCountry?: string | null;
+  birthState?: string | null;
+  birthCity?: string | null;
+  state?: string | null;
+  city?: string | null;
+  currentLocation?: string | null;
+  maritalStatus?: string | null;
+  occupation?: string | null;
+  birthCoordinates?: SafeCustomerBirthCoordinates;
+  savedAddressCount?: number;
+  createdAt: string;
+  updatedAt: string;
+  lastLoginAt: string | null;
+}
+
+export interface CustomerProfileCompletionInfo {
+  percent: number;
+  completed: boolean;
+  completedFields: number;
+  totalFields: number;
+  missingFields: string[];
+}
+
+export interface CustomerAddressRecord {
+  id: string;
+  fullName: string;
+  mobile: string;
+  houseFlatBuilding: string;
+  streetArea: string;
+  landmark: string;
+  country: string;
+  state: string;
+  city: string;
+  pinCode: string;
+  addressType: 'Home' | 'Office' | 'Other';
+  isDefault: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CustomerConsultationItem {
+  id: string;
+  customerId: string;
+  customerName: string;
+  astrologerId: string;
+  astrologerName: string;
+  astrologerPhoto: string;
+  astrologerTitle: string;
+  type: 'chat' | 'audio' | 'video';
+  bookingDate: string;
+  scheduledDate: string;
+  scheduledTimeSlot: string;
+  durationMinutes: number;
+  amount: number;
+  bookingStatus: string;
+  paymentStatus: string;
+  birthDetails: Record<string, unknown> | null;
+  notes: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CustomerOrderItemRecord {
+  id: string;
+  productId: string;
+  name: string;
+  category: string;
+  price: number;
+  photoUrl: string;
+  quantity: number;
+  selectedOption?: string;
+}
+
+export interface CustomerOrderTimelineStep {
+  status: string;
+  timestamp: string;
+  note?: string | null;
+}
+
+export interface CustomerOrderRecord {
+  id: string;
+  customerId: string;
+  storeType: 'gifts' | 'astrology';
+  orderDate: string;
+  trackingNumber: string;
+  items: CustomerOrderItemRecord[];
+  totalQuantity: number;
+  subtotal: number;
+  discountAmount: number;
+  shippingFee: number;
+  totalAmount: number;
+  paymentStatus: string;
+  orderStatus: string;
+  deliveryStatus: string;
+  shippingCarrier: string;
+  estimatedDelivery: string;
+  recipientName: string;
+  recipientPhone: string;
+  deliveryAddress: string;
+  deliveryAddressId: string | null;
+  statusTimeline: CustomerOrderTimelineStep[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WalletTransactionRecord {
+  id: string;
+  date: string;
+  description: string;
+  type: 'credit' | 'debit';
+  amount: number;
+  status: 'completed' | 'pending' | 'failed' | 'reversed';
+  referenceId: string | null;
+}
+
+export interface CustomerWalletSummary {
+  availableBalance: number;
+  totalAmountAdded: number;
+  totalAmountUsed: number;
+  currency: 'INR';
+  transactions: WalletTransactionRecord[];
+}
+
+export interface GeocodedCityOption {
+  name: string;
+  state: string;
+  country: string;
+  lat: number;
+  lng: number;
+  timezoneId: string;
+  source?: string;
+}
+
+export interface AdminCustomerStats {
+  totalCustomers: number;
+  todayRegistrations: number;
+  profileCompleted: number;
+  profileIncomplete: number;
+  mobileVerified: number;
+  mobileUnverified: number;
+}
+
 class ApiService {
+  private async requestAdminWithDevDemoFallback<T>(
+    primaryPath: string,
+    devDemoPath: string,
+    options: RequestInit = {},
+    authScope: 'admin' | 'none' = 'admin'
+  ): Promise<T> {
+    try {
+      return await request<T>(primaryPath, options, authScope);
+    } catch (err: any) {
+      if (import.meta.env.DEV && err?.status === 503) {
+        return request<T>(devDemoPath, options, authScope);
+      }
+      throw err;
+    }
+  }
+
   // ================= ADMIN AUTH ================= //
   async adminLogin(email: string, password: string) {
-    const data = await request<{ token: string; expiresAt: string; admin: any }>('/api/admin/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({ email, password })
-    });
+    const data = await this.requestAdminWithDevDemoFallback<{ token: string; expiresAt: string; admin: any; dataSource?: string }>(
+      '/api/admin/auth/login',
+      '/api/dev-demo/admin/auth/login',
+      {
+        method: 'POST',
+        body: JSON.stringify({ email, password }),
+      },
+      'none'
+    );
     setStoredAdminToken(data.token);
     return data;
   }
 
   async adminGetMe() {
-    return request<{ admin: any }>('/api/admin/auth/me');
+    return this.requestAdminWithDevDemoFallback<{ admin: any; dataSource?: string }>(
+      '/api/admin/auth/me',
+      '/api/dev-demo/admin/auth/me'
+    );
   }
 
   async adminLogout() {
     try {
-      await request('/api/admin/auth/logout', { method: 'POST' });
+      await this.requestAdminWithDevDemoFallback(
+        '/api/admin/auth/logout',
+        '/api/dev-demo/admin/auth/logout',
+        { method: 'POST' }
+      );
     } finally {
       setStoredAdminToken(null);
     }
   }
 
   async adminSetupDemo(email?: string, password?: string) {
-    return request<{ success: boolean; message: string; email: string }>('/api/admin/auth/setup-demo', {
-      method: 'POST',
-      body: JSON.stringify({ email, password })
-    });
+    return this.requestAdminWithDevDemoFallback<{ success: boolean; message: string; email: string; temporaryPassword?: string }>(
+      '/api/admin/auth/setup-demo',
+      '/api/dev-demo/admin/auth/setup-demo',
+      {
+        method: 'POST',
+        body: JSON.stringify({ email, password }),
+      },
+      'none'
+    );
+  }
+
+  // ================= ADMIN CUSTOMER MANAGEMENT (MILESTONE A) ================= //
+  async adminGetCustomerStats() {
+    return this.requestAdminWithDevDemoFallback<{
+      stats: AdminCustomerStats;
+      dataSource?: string;
+    }>('/api/admin/customers/stats', '/api/dev-demo/admin/customers/stats');
+  }
+
+  async adminGetCustomers(params: {
+    page?: number;
+    limit?: number;
+    search?: string;
+    status?: string;
+    registrationDate?: string;
+    dateFrom?: string;
+    dateTo?: string;
+  } = {}) {
+    const query = new URLSearchParams();
+    if (params.page) query.set('page', String(params.page));
+    if (params.limit) query.set('limit', String(params.limit));
+    if (params.search) query.set('search', params.search);
+    if (params.status && params.status !== 'all') query.set('status', params.status);
+    if (params.registrationDate) query.set('registrationDate', params.registrationDate);
+    if (params.dateFrom) query.set('dateFrom', params.dateFrom);
+    if (params.dateTo) query.set('dateTo', params.dateTo);
+    const qs = query.toString();
+    const suffix = qs ? `?${qs}` : '';
+    return this.requestAdminWithDevDemoFallback<{
+      customers: SafeCustomerProfile[];
+      pagination: {
+        total: number;
+        page: number;
+        limit: number;
+        totalPages: number;
+        hasNextPage: boolean;
+        hasPrevPage: boolean;
+      };
+      dataSource?: string;
+    }>(`/api/admin/customers${suffix}`, `/api/dev-demo/admin/customers${suffix}`);
+  }
+
+  async adminGetCustomerById(id: string) {
+    const encoded = encodeURIComponent(id);
+    return this.requestAdminWithDevDemoFallback<{
+      customer: SafeCustomerProfile;
+      dataSource?: string;
+    }>(`/api/admin/customers/${encoded}`, `/api/dev-demo/admin/customers/${encoded}`);
+  }
+
+  async adminUpdateCustomerAccountStatus(id: string, status: 'ACTIVE' | 'INACTIVE') {
+    const encoded = encodeURIComponent(id);
+    return this.requestAdminWithDevDemoFallback<{
+      success: boolean;
+      customer: SafeCustomerProfile;
+      message: string;
+      dataSource?: string;
+    }>(
+      `/api/admin/customers/${encoded}/status`,
+      `/api/dev-demo/admin/customers/${encoded}/status`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ status }),
+      }
+    );
   }
 
   // ================= ADMIN DASHBOARD ================= //
@@ -742,6 +1026,414 @@ class ApiService {
         method: 'POST',
         body: JSON.stringify(payload),
       },
+      'customer'
+    );
+  }
+
+  // ================= MILESTONE A: CUSTOMER ACCOUNT & DEV OTP ================= //
+  async sendCustomerDevOtp(mobile: string) {
+    return this.requestCustomerWithDevDemoFallback<{
+      success: boolean;
+      mobile: string;
+      expiresInSeconds: number;
+      expiresAt: string;
+      isDevelopmentOtp: boolean;
+      devOtp?: string;
+      message: string;
+      dataSource?: 'mongodb-atlas' | 'dev-demo-sandbox';
+    }>(
+      '/api/customers/otp/send',
+      '/api/dev-demo/customers/otp/send',
+      {
+        method: 'POST',
+        body: JSON.stringify({ mobile }),
+      },
+      'none'
+    );
+  }
+
+  async verifyCustomerOtp(mobile: string, otp: string) {
+    return this.requestCustomerWithDevDemoFallback<{
+      success: boolean;
+      verified: boolean;
+      mobile: string;
+      message: string;
+      dataSource?: 'mongodb-atlas' | 'dev-demo-sandbox';
+    }>(
+      '/api/customers/otp/verify',
+      '/api/dev-demo/customers/otp/verify',
+      {
+        method: 'POST',
+        body: JSON.stringify({ mobile, otp }),
+      },
+      'none'
+    );
+  }
+
+  async registerCustomerAccount(payload: {
+    fullName: string;
+    mobile: string;
+    email: string;
+    password: string;
+    confirmPassword: string;
+    otp: string;
+  }) {
+    setStoredCustomerToken(null);
+    return this.requestCustomerWithDevDemoFallback<{
+      success: boolean;
+      message: string;
+      expiresAt: string;
+      customer: SafeCustomerProfile;
+      dataSource?: 'mongodb-atlas' | 'dev-demo-sandbox';
+    }>(
+      '/api/customers/register',
+      '/api/dev-demo/customers/register',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      'none'
+    );
+  }
+
+  async loginCustomerAccount(identifier: string, password: string) {
+    setStoredCustomerToken(null);
+    return this.requestCustomerWithDevDemoFallback<{
+      success: boolean;
+      message: string;
+      expiresAt: string;
+      customer: SafeCustomerProfile;
+      dataSource?: 'mongodb-atlas' | 'dev-demo-sandbox';
+    }>(
+      '/api/customers/login',
+      '/api/dev-demo/customers/login',
+      {
+        method: 'POST',
+        body: JSON.stringify({ identifier, password }),
+      },
+      'none'
+    );
+  }
+
+  async getCustomerAccountMe() {
+    return this.requestCustomerWithDevDemoFallback<{
+      customer: SafeCustomerProfile;
+      profileCompletion?: CustomerProfileCompletionInfo;
+      dataSource?: 'mongodb-atlas' | 'dev-demo-sandbox';
+    }>('/api/customers/me', '/api/dev-demo/customers/me', {}, 'customer');
+  }
+
+  async logoutCustomerAccount() {
+    try {
+      await this.requestCustomerWithDevDemoFallback<{
+        success: boolean;
+        message: string;
+        dataSource?: 'mongodb-atlas' | 'dev-demo-sandbox';
+      }>(
+        '/api/customers/logout',
+        '/api/dev-demo/customers/logout',
+        { method: 'POST' },
+        'customer'
+      );
+    } finally {
+      setStoredCustomerToken(null);
+    }
+  }
+
+  // ================= MILESTONE B: CUSTOMER ACCOUNT PORTAL ================= //
+  async updateCustomerProfile(payload: {
+    fullName?: string;
+    gender?: 'Male' | 'Female' | 'Other' | '';
+    dateOfBirth?: string;
+    timeOfBirth?: string;
+    placeOfBirth?: string;
+    birthCountry?: string;
+    birthState?: string;
+    birthCity?: string;
+    currentLocation?: string;
+    maritalStatus?: string;
+    occupation?: string;
+  }) {
+    return this.requestCustomerWithDevDemoFallback<{
+      success: boolean;
+      message: string;
+      customer: SafeCustomerProfile;
+      profileCompletion: CustomerProfileCompletionInfo;
+      dataSource?: 'mongodb-atlas' | 'dev-demo-sandbox';
+    }>(
+      '/api/customers/me/profile',
+      '/api/dev-demo/customers/me/profile',
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+      'customer'
+    );
+  }
+
+  async uploadCustomerPhoto(photoDataUrl: string) {
+    return this.requestCustomerWithDevDemoFallback<{
+      success: boolean;
+      message: string;
+      customer: SafeCustomerProfile;
+      profileCompletion: CustomerProfileCompletionInfo;
+      dataSource?: 'mongodb-atlas' | 'dev-demo-sandbox';
+    }>(
+      '/api/customers/me/photo',
+      '/api/dev-demo/customers/me/photo',
+      {
+        method: 'POST',
+        body: JSON.stringify({ photoDataUrl }),
+      },
+      'customer'
+    );
+  }
+
+  async saveCustomerBirthDetails(payload: {
+    dateOfBirth: string;
+    timeOfBirth: string;
+    placeOfBirth: string;
+    country: string;
+    state: string;
+    city: string;
+    latitude?: number | null;
+    longitude?: number | null;
+    timezone?: string | null;
+  }) {
+    return this.requestCustomerWithDevDemoFallback<{
+      success: boolean;
+      message: string;
+      customer: SafeCustomerProfile;
+      birthChart: SafeCustomerBirthCoordinates & { reason?: string };
+      profileCompletion: CustomerProfileCompletionInfo;
+      dataSource?: 'mongodb-atlas' | 'dev-demo-sandbox';
+    }>(
+      '/api/customers/me/birth-details',
+      '/api/dev-demo/customers/me/birth-details',
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      },
+      'customer'
+    );
+  }
+
+  async searchKundliCities(query: string): Promise<GeocodedCityOption[]> {
+    const data = await request<{ cities: GeocodedCityOption[] }>(
+      `/api/kundli/cities?q=${encodeURIComponent(query)}`,
+      {},
+      'none'
+    );
+    return data.cities || [];
+  }
+
+  async getCustomerConsultations() {
+    return this.requestCustomerWithDevDemoFallback<{
+      consultations: CustomerConsultationItem[];
+      dataSource?: 'mongodb-atlas' | 'dev-demo-sandbox';
+    }>('/api/customers/me/consultations', '/api/dev-demo/customers/me/consultations', {}, 'customer');
+  }
+
+  async getCustomerConsultationById(consultationId: string) {
+    const encoded = encodeURIComponent(consultationId);
+    return this.requestCustomerWithDevDemoFallback<{
+      consultation: CustomerConsultationItem;
+      dataSource?: 'mongodb-atlas' | 'dev-demo-sandbox';
+    }>(
+      `/api/customers/me/consultations/${encoded}`,
+      `/api/dev-demo/customers/me/consultations/${encoded}`,
+      {},
+      'customer'
+    );
+  }
+
+  async createCustomerConsultation(payload: {
+    astrologerId: string;
+    astrologerName?: string;
+    astrologerPhoto?: string;
+    astrologerTitle?: string;
+    type: 'chat' | 'audio' | 'video';
+    scheduledDate: string;
+    scheduledTimeSlot: string;
+    durationMinutes: number;
+    fee: number;
+    birthDetails?: Record<string, unknown>;
+    notes?: string;
+  }) {
+    return this.requestCustomerWithDevDemoFallback<{
+      success: boolean;
+      consultation: CustomerConsultationItem;
+      dataSource?: 'mongodb-atlas' | 'dev-demo-sandbox';
+    }>(
+      '/api/customers/me/consultations',
+      '/api/dev-demo/customers/me/consultations',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      'customer'
+    );
+  }
+
+  async getCustomerOrders() {
+    return this.requestCustomerWithDevDemoFallback<{
+      orders: CustomerOrderRecord[];
+      dataSource?: 'mongodb-atlas' | 'dev-demo-sandbox';
+    }>('/api/customers/me/orders', '/api/dev-demo/customers/me/orders', {}, 'customer');
+  }
+
+  async getCustomerOrderById(orderId: string) {
+    const encoded = encodeURIComponent(orderId);
+    return this.requestCustomerWithDevDemoFallback<{
+      order: CustomerOrderRecord;
+      dataSource?: 'mongodb-atlas' | 'dev-demo-sandbox';
+    }>(
+      `/api/customers/me/orders/${encoded}`,
+      `/api/dev-demo/customers/me/orders/${encoded}`,
+      {},
+      'customer'
+    );
+  }
+
+  async createCustomerOrder(payload: {
+    storeType?: 'gifts' | 'astrology';
+    deliveryAddressId?: string;
+    recipientName?: string;
+    recipientPhone?: string;
+    deliveryAddress?: string;
+    items: Array<{
+      id?: string;
+      productId: string;
+      quantity: number;
+      selectedOption?: string;
+      product?: {
+        id: string;
+        name: string;
+        category: string;
+        price: number;
+        photoUrl: string;
+      };
+    }>;
+  }) {
+    return this.requestCustomerWithDevDemoFallback<{
+      success: boolean;
+      order: CustomerOrderRecord;
+      dataSource?: 'mongodb-atlas' | 'dev-demo-sandbox';
+    }>(
+      '/api/customers/me/orders',
+      '/api/dev-demo/customers/me/orders',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      'customer'
+    );
+  }
+
+  async getCustomerWalletSummary() {
+    return this.requestCustomerWithDevDemoFallback<{
+      wallet: CustomerWalletSummary;
+      dataSource?: 'mongodb-atlas' | 'dev-demo-sandbox';
+    }>('/api/customers/me/wallet', '/api/dev-demo/customers/me/wallet', {}, 'customer');
+  }
+
+  async getCustomerAddresses() {
+    return this.requestCustomerWithDevDemoFallback<{
+      addresses: CustomerAddressRecord[];
+      dataSource?: 'mongodb-atlas' | 'dev-demo-sandbox';
+    }>('/api/customers/me/addresses', '/api/dev-demo/customers/me/addresses', {}, 'customer');
+  }
+
+  async addCustomerAddress(payload: {
+    fullName: string;
+    mobile: string;
+    houseFlatBuilding: string;
+    streetArea: string;
+    landmark?: string;
+    country: string;
+    state: string;
+    city: string;
+    pinCode: string;
+    addressType: 'Home' | 'Office' | 'Other';
+    isDefault?: boolean;
+  }) {
+    return this.requestCustomerWithDevDemoFallback<{
+      success: boolean;
+      message: string;
+      address: CustomerAddressRecord;
+      addresses: CustomerAddressRecord[];
+      dataSource?: 'mongodb-atlas' | 'dev-demo-sandbox';
+    }>(
+      '/api/customers/me/addresses',
+      '/api/dev-demo/customers/me/addresses',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      'customer'
+    );
+  }
+
+  async updateCustomerAddress(
+    addressId: string,
+    payload: {
+      fullName: string;
+      mobile: string;
+      houseFlatBuilding: string;
+      streetArea: string;
+      landmark?: string;
+      country: string;
+      state: string;
+      city: string;
+      pinCode: string;
+      addressType: 'Home' | 'Office' | 'Other';
+      isDefault?: boolean;
+    }
+  ) {
+    const encoded = encodeURIComponent(addressId);
+    return this.requestCustomerWithDevDemoFallback<{
+      success: boolean;
+      message: string;
+      address: CustomerAddressRecord;
+      addresses: CustomerAddressRecord[];
+      dataSource?: 'mongodb-atlas' | 'dev-demo-sandbox';
+    }>(
+      `/api/customers/me/addresses/${encoded}`,
+      `/api/dev-demo/customers/me/addresses/${encoded}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+      'customer'
+    );
+  }
+
+  async deleteCustomerAddress(addressId: string) {
+    const encoded = encodeURIComponent(addressId);
+    return this.requestCustomerWithDevDemoFallback<{
+      success: boolean;
+      message: string;
+      addresses: CustomerAddressRecord[];
+      dataSource?: 'mongodb-atlas' | 'dev-demo-sandbox';
+    }>(
+      `/api/customers/me/addresses/${encoded}`,
+      `/api/dev-demo/customers/me/addresses/${encoded}`,
+      { method: 'DELETE' },
+      'customer'
+    );
+  }
+
+  async setDefaultCustomerAddress(addressId: string) {
+    const encoded = encodeURIComponent(addressId);
+    return this.requestCustomerWithDevDemoFallback<{
+      success: boolean;
+      message: string;
+      addresses: CustomerAddressRecord[];
+      dataSource?: 'mongodb-atlas' | 'dev-demo-sandbox';
+    }>(
+      `/api/customers/me/addresses/${encoded}/default`,
+      `/api/dev-demo/customers/me/addresses/${encoded}/default`,
+      { method: 'PATCH' },
       'customer'
     );
   }

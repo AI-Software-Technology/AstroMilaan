@@ -6,15 +6,22 @@ import {
   type IConsultationBillingPolicy,
 } from '../db/models';
 import {
+  clearCustomerSessionCookie,
   createCustomerSession,
   deleteCustomerSession,
   hashPassword,
   requireCustomerAuth,
+  setCustomerSessionCookie,
   verifyPassword,
   type AuthenticatedCustomerRequest,
   type CustomerAuthStore,
   createCustomerAuthMiddleware,
 } from '../auth/customerAuth';
+import {
+  extractAstrologySessionCookie,
+  requireAstrologyCustomerAuth,
+  type AuthenticatedAstrologyCustomerRequest,
+} from '../auth/astrologyCustomerAuth';
 import {
   checkConsultationWalletEligibility,
   DEFAULT_BILLING_POLICY_ID,
@@ -46,6 +53,39 @@ export function createWalletConsultationRouter(deps: WalletConsultationRouterDep
     deps.getBillingPolicy ||
     (() => ConsultationBillingPolicyModel.findOne({ id: DEFAULT_BILLING_POLICY_ID }).select('-_id').lean());
   const loadAstrologerProfile = deps.getAstrologerProfile || getAstrologerFullProfile;
+
+  // Supports dedicated Astrology Customer cookie (`astro_customer_session`) on wallet & consultation eligibility
+  // while preserving legacy customerAuthMiddleware for backward compatibility & Phase-1 tests.
+  const walletEligibilityAuthMiddleware: typeof customerAuthMiddleware = async (req, res, next) => {
+    if (!deps.authStore && extractAstrologySessionCookie(req)) {
+      await requireAstrologyCustomerAuth(req as AuthenticatedAstrologyCustomerRequest, res, () => {
+        const astro = (req as AuthenticatedAstrologyCustomerRequest).astrologyCustomer;
+        if (astro) {
+          req.customer = {
+            id: astro.customer_id,
+            fullName: astro.full_name,
+            email: astro.email,
+            phone: astro.mobile_number,
+            mobile: astro.mobile_number,
+            role: 'CUSTOMER',
+            accountStatus: astro.account_status === 'active' ? 'active' : 'suspended',
+            mobileVerified: astro.mobile_verified,
+            emailVerified: astro.email_verified,
+            profileCompleted: astro.profile_completion_status === 'complete',
+            profileCompletionPercent: astro.profile_completion_percent,
+            registrationSource: 'ASTROLOGY_CUSTOMER',
+            walletBalance: astro.wallet_balance,
+            createdAt: astro.created_at,
+            updatedAt: astro.updated_at,
+            lastLoginAt: astro.last_login_at,
+          };
+        }
+        next();
+      });
+      return;
+    }
+    return customerAuthMiddleware(req, res, next);
+  };
 
   // ================= CUSTOMER AUTHENTICATION ================= //
 
@@ -91,13 +131,7 @@ export function createWalletConsultationRouter(deps: WalletConsultationRouterDep
       const { token, expiresAt } = deps.authStore?.createSession
         ? await deps.authStore.createSession(customer.id)
         : await createCustomerSession(customer.id);
-      res.cookie('customer_session', token, {
-        httpOnly: true,
-        sameSite: 'none',
-        secure: true,
-        partitioned: true,
-        maxAge: 7 * 24 * 60 * 60 * 1000,
-      });
+      setCustomerSessionCookie(req, res, token);
 
       res.json({
         token,
@@ -150,8 +184,14 @@ export function createWalletConsultationRouter(deps: WalletConsultationRouterDep
         password_hash: hash,
         salt,
         city,
-        role: 'member',
+        role: 'CUSTOMER',
         account_status: 'active',
+        mobile_verified: false,
+        email_verified: false,
+        profile_completed: false,
+        profile_completion_percent: 0,
+        registration_source: 'ASTRO_MILAAN',
+        last_login_at: now,
         is_reported: 0,
         membership_tier: 'Free Discovery',
         calling_minutes: 0,
@@ -161,6 +201,7 @@ export function createWalletConsultationRouter(deps: WalletConsultationRouterDep
       });
 
       const { token, expiresAt } = await createCustomerSession(id);
+      setCustomerSessionCookie(req, res, token);
       res.status(201).json({
         token,
         expiresAt,
@@ -169,7 +210,7 @@ export function createWalletConsultationRouter(deps: WalletConsultationRouterDep
           fullName,
           email,
           phone,
-          role: 'member',
+          role: 'CUSTOMER',
           walletBalance: 0,
         },
       });
@@ -189,12 +230,7 @@ export function createWalletConsultationRouter(deps: WalletConsultationRouterDep
           await deleteCustomerSession(req.customerToken);
         }
       }
-      res.clearCookie('customer_session', {
-        httpOnly: true,
-        sameSite: 'none',
-        secure: true,
-        partitioned: true,
-      });
+      clearCustomerSessionCookie(req, res);
       res.json({ success: true });
     } catch (error) {
       console.error('[CustomerAuth] Logout failed:', error);
@@ -210,7 +246,7 @@ export function createWalletConsultationRouter(deps: WalletConsultationRouterDep
   // ================= WALLET & RECHARGE PREVIEW (PHASE 1 — READ-ONLY) ================= //
 
   // GET /api/wallet/me — strictly authenticated customer's own balance + active recharge package preview
-  router.get('/wallet/me', customerAuthMiddleware, async (req: AuthenticatedCustomerRequest, res: Response): Promise<void> => {
+  router.get('/wallet/me', walletEligibilityAuthMiddleware, async (req: AuthenticatedCustomerRequest, res: Response): Promise<void> => {
     try {
       const requestedUserId = asCleanString(req.query.userId) || asCleanString(req.query.customerId);
       if (requestedUserId && requestedUserId !== req.customer!.id) {
@@ -269,7 +305,7 @@ export function createWalletConsultationRouter(deps: WalletConsultationRouterDep
   // POST /api/astrology/consultations/check-eligibility
   router.post(
     '/astrology/consultations/check-eligibility',
-    customerAuthMiddleware,
+    walletEligibilityAuthMiddleware,
     async (req: AuthenticatedCustomerRequest, res: Response): Promise<void> => {
       try {
         const astrologerId = asCleanString(req.body?.astrologerId);

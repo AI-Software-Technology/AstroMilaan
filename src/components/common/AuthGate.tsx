@@ -41,7 +41,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ targetTabName = 'this sectio
             Sign In Required
           </h2>
           <p className="text-xs sm:text-sm text-neutral-600 leading-relaxed text-balance">
-            To view <strong>{targetTabName}</strong>, please sign in with your customer credentials or register a quick demo profile.
+            To view <strong>{targetTabName}</strong>, please log in with your customer account or sign up in seconds.
           </p>
         </div>
 
@@ -60,18 +60,22 @@ export const AuthGate: React.FC<AuthGateProps> = ({ targetTabName = 'this sectio
             onClick={() => openAuthModal('login', currentTab)}
             className={`w-full py-3 rounded-lg text-xs font-semibold tracking-wide transition-colors cursor-pointer shadow-xs ${
               isAstrologySection
-                ? 'bg-[#FFC43D] hover:bg-[#eab233] text-[#29252A]'
+                ? 'bg-[#6B2B12] hover:bg-[#54200C] text-white'
                 : 'bg-[#E90058] hover:bg-[#BB0647] text-white'
             }`}
           >
-            Sign In to Continue →
+            Customer Login →
           </button>
 
           <button
             onClick={() => openAuthModal('signup', currentTab)}
-            className="w-full py-2.5 rounded-lg border border-neutral-300 hover:bg-neutral-50 text-neutral-700 text-xs font-medium transition-colors cursor-pointer"
+            className={`w-full py-2.5 rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
+              isAstrologySection
+                ? 'border-[#D99B26] bg-[#FFC43D] hover:bg-[#ebb12e] text-[#3B180A]'
+                : 'border-neutral-300 hover:bg-neutral-50 text-neutral-700'
+            }`}
           >
-            Create New Demo Account
+            Create Customer Account
           </button>
 
           <button

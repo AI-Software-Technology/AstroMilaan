@@ -1,19 +1,42 @@
 import { Router, Response } from 'express';
 import { asCleanString, escapeRegex } from '../db/database';
 import {
+  AstrologerAccountModel,
+  AstrologerActivityLogModel,
+  AstrologerApplicationModel,
+  AstrologerDocumentModel,
   AstrologerModel,
   ConsultationModel,
   ConsultationBillingPolicyModel,
   LiveSessionModel,
   HomepageContentModel,
   FlaggedChatModel,
+  type IAstrologerDocument,
   type IRechargePackageConfig,
 } from '../db/models';
 import { requireAdminAuth, logAdminAction, AuthenticatedAdminRequest } from '../auth/adminAuth';
+import { revokeAllAstrologerSessionsForAccount } from '../auth/astrologerAuth';
 import {
   DEFAULT_BILLING_POLICY_ID,
   normalizeBillingPolicy,
 } from '../services/walletEligibilityService';
+import { recordAstrologyCustomerActivity } from '../services/astrologyActivityService';
+import { authRateLimiter } from '../services/rateLimitService';
+import {
+  getPrivateStorageStatus,
+  readPrivateDocumentFile,
+  signDocumentAccessToken,
+  verifyDocumentAccessToken,
+} from '../services/astrologerSecurity';
+import { getAstrologerEmailProviderStatus } from '../services/astrologerEmailService';
+import {
+  approveAstrologerApplication,
+  recordAstrologerActivity,
+  rejectAstrologerApplication,
+  retryApprovalCredentialEmail,
+  serializeApplicationForAdmin,
+  serializeDocumentMetadata,
+} from '../services/astrologerService';
 
 export const adminAstrologyRouter = Router();
 
@@ -237,10 +260,33 @@ adminAstrologyRouter.patch('/consultations/:id', requireAdminAuth, async (req: A
       return;
     }
 
-    await ConsultationModel.updateOne(
+    const nowIso = new Date().toISOString();
+    const updated = await ConsultationModel.findOneAndUpdate(
       { id },
-      { $set: { status, notes, updated_at: new Date().toISOString() } }
-    );
+      { $set: { status, notes, updated_at: nowIso } },
+      { new: true }
+    )
+      .select('-_id')
+      .lean();
+
+    if (!updated) {
+      res.status(404).json({ error: 'Consultation not found' });
+      return;
+    }
+
+    if (status === 'completed' && updated.customer_id?.startsWith('astro_cust_')) {
+      void recordAstrologyCustomerActivity({
+        customerId: updated.customer_id,
+        eventType: 'consultation_completed',
+        title: `Consultation completed with ${updated.astrologer_name}`,
+        description: `${String(updated.type || '').toUpperCase()} · ${updated.duration_minutes} mins`,
+        referenceType: 'consultation',
+        referenceId: updated.id,
+        actorRole: 'admin',
+        metadata: { status: 'completed', fee: Number(updated.fee || 0) },
+        createdAt: nowIso,
+      });
+    }
 
     await logAdminAction(req.admin!.id, req.admin!.email, 'UPDATE_CONSULTATION', 'consultation', id, { status, notes });
 
@@ -493,3 +539,585 @@ adminAstrologyRouter.put('/billing-policy', requireAdminAuth, async (req: Authen
     res.status(500).json({ error: 'Failed to update consultation billing policy' });
   }
 });
+
+// ============================================================================
+// PHASE 2 — ASTROLOGER ONBOARDING APPLICATIONS, DOCUMENTS & APPROVAL WORKFLOW
+// ============================================================================
+
+// GET /api/admin/astrology/applications
+adminAstrologyRouter.get('/applications', requireAdminAuth, async (req: AuthenticatedAdminRequest, res: Response): Promise<void> => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const search = asCleanString(req.query.search);
+    const statusParam = asCleanString(req.query.status)?.toUpperCase();
+    const specialty = asCleanString(req.query.specialty);
+    const page = Math.max(1, Math.floor(Number(req.query.page) || 1));
+    const limit = Math.min(50, Math.max(1, Math.floor(Number(req.query.limit) || 20)));
+
+    const filter: Record<string, unknown> = {};
+    if (statusParam && statusParam !== 'ALL') {
+      if (statusParam === 'PENDING_REVIEW' || statusParam === 'PENDING') {
+        filter.status = { $in: ['PENDING_REVIEW', 'UNDER_REVIEW'] };
+      } else if (['UNDER_REVIEW', 'APPROVED', 'REJECTED'].includes(statusParam)) {
+        filter.status = statusParam;
+      }
+    }
+    if (specialty) {
+      filter.specialties = specialty;
+    }
+    if (search) {
+      const rx = new RegExp(escapeRegex(search), 'i');
+      filter.$or = [
+        { full_name: rx },
+        { email: rx },
+        { mobile_number: rx },
+        { application_ref: rx },
+        { approved_login_id: rx },
+      ];
+    }
+
+    const [total, apps, pendingCount, approvedCount, rejectedCount, allCount] = await Promise.all([
+      AstrologerApplicationModel.countDocuments(filter),
+      AstrologerApplicationModel.find(filter)
+        .sort({ submitted_at: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .lean(),
+      AstrologerApplicationModel.countDocuments({ status: { $in: ['PENDING_REVIEW', 'UNDER_REVIEW'] } }),
+      AstrologerApplicationModel.countDocuments({ status: 'APPROVED' }),
+      AstrologerApplicationModel.countDocuments({ status: 'REJECTED' }),
+      AstrologerApplicationModel.countDocuments({}),
+    ]);
+
+    const appIds = apps.map((a) => a.id);
+    const [docs, accounts] = await Promise.all([
+      appIds.length > 0
+        ? AstrologerDocumentModel.find({ application_id: { $in: appIds } }).lean<IAstrologerDocument[]>()
+        : Promise.resolve([] as IAstrologerDocument[]),
+      appIds.length > 0
+        ? AstrologerAccountModel.find({ application_id: { $in: appIds } }).lean()
+        : Promise.resolve([]),
+    ]);
+
+    const docsByApp = new Map<string, IAstrologerDocument[]>();
+    for (const d of docs) {
+      const key = String(d.application_id || '');
+      if (!docsByApp.has(key)) docsByApp.set(key, []);
+      docsByApp.get(key)!.push(d);
+    }
+    const accountByApp = new Map(accounts.map((acc) => [acc.application_id, acc]));
+
+    res.json({
+      applications: apps.map((app) => {
+        const acc = accountByApp.get(app.id);
+        return serializeApplicationForAdmin(
+          app,
+          docsByApp.get(app.id) || [],
+          acc
+            ? {
+                accountStatus: acc.account_status,
+                loginStatus: acc.login_status,
+                lastLoginAt: acc.last_login_at ?? null,
+                mustChangePassword: acc.must_change_password,
+              }
+            : null
+        );
+      }),
+      counts: {
+        pending: pendingCount,
+        approved: approvedCount,
+        rejected: rejectedCount,
+        all: allCount,
+      },
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages: Math.max(1, Math.ceil(total / limit)),
+      },
+      providerStatus: {
+        email: getAstrologerEmailProviderStatus(),
+        storage: getPrivateStorageStatus(),
+      },
+    });
+  } catch (error) {
+    console.error('Failed to list astrologer applications:', error);
+    res.status(500).json({ error: 'Failed to retrieve astrologer applications.' });
+  }
+});
+
+// GET /api/admin/astrology/applications/:id
+adminAstrologyRouter.get('/applications/:id', requireAdminAuth, async (req: AuthenticatedAdminRequest, res: Response): Promise<void> => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const id = asCleanString(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Application ID is required.' });
+      return;
+    }
+
+    const app = await AstrologerApplicationModel.findOne({ id }).lean();
+    if (!app) {
+      res.status(404).json({ error: 'Astrologer application not found.' });
+      return;
+    }
+
+    const [docs, acc, audit] = await Promise.all([
+      AstrologerDocumentModel.find({ application_id: app.id }).lean(),
+      AstrologerAccountModel.findOne({ application_id: app.id }).lean(),
+      AstrologerActivityLogModel.find({ application_id: app.id })
+        .sort({ created_at: -1 })
+        .limit(50)
+        .select('-_id')
+        .lean(),
+    ]);
+
+    res.json({
+      application: serializeApplicationForAdmin(
+        app,
+        docs,
+        acc
+          ? {
+              accountStatus: acc.account_status,
+              loginStatus: acc.login_status,
+              lastLoginAt: acc.last_login_at ?? null,
+              mustChangePassword: acc.must_change_password,
+            }
+          : null
+      ),
+      auditLogs: audit.map((l) => ({
+        id: l.id,
+        eventType: l.event_type,
+        actorRole: l.actor_role,
+        actorEmail: l.actor_email ?? null,
+        summary: l.summary,
+        metadata: l.metadata ?? null,
+        createdAt: l.created_at,
+      })),
+      providerStatus: {
+        email: getAstrologerEmailProviderStatus(),
+        storage: getPrivateStorageStatus(),
+      },
+    });
+  } catch {
+    res.status(500).json({ error: 'Failed to retrieve application details.' });
+  }
+});
+
+// GET /api/admin/astrology/applications/:id/documents/:docId/access
+adminAstrologyRouter.get(
+  '/applications/:id/documents/:docId/access',
+  requireAdminAuth,
+  async (req: AuthenticatedAdminRequest, res: Response): Promise<void> => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const applicationId = asCleanString(req.params.id);
+      const docId = asCleanString(req.params.docId);
+      if (!applicationId || !docId) {
+        res.status(400).json({ error: 'Application ID and Document ID are required.' });
+        return;
+      }
+
+      const doc = await AstrologerDocumentModel.findOne({ id: docId, application_id: applicationId }).lean();
+      if (!doc) {
+        res.status(404).json({ error: 'Verification document not found for this application.' });
+        return;
+      }
+
+      const token = signDocumentAccessToken({
+        docId: doc.id,
+        applicationId,
+        adminId: req.admin!.id,
+        ttlSeconds: 180,
+      });
+
+      await recordAstrologerActivity({
+        eventType: 'DOCUMENT_ACCESS_ISSUED',
+        applicationId,
+        actorRole: 'admin',
+        actorId: req.admin!.id,
+        actorEmail: req.admin!.email,
+        summary: `Issued temporary private view access for ${doc.doc_type} document.`,
+        metadata: { docId: doc.id, docType: doc.doc_type },
+      });
+
+      res.json({
+        url: `/api/admin/astrology/documents/stream/${encodeURIComponent(token)}`,
+        mimeType: doc.mime_type,
+        originalFilename: doc.original_filename,
+        expiresInSeconds: 180,
+      });
+    } catch {
+      res.status(500).json({ error: 'Unable to authorize document access.' });
+    }
+  }
+);
+
+// GET /api/admin/astrology/documents/stream/:token
+adminAstrologyRouter.get(
+  '/documents/stream/:token',
+  requireAdminAuth,
+  async (req: AuthenticatedAdminRequest, res: Response): Promise<void> => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    try {
+      const rawToken = String(req.params.token || '').trim();
+      const payload = verifyDocumentAccessToken(rawToken);
+      if (!payload || payload.adminId !== req.admin!.id) {
+        res.status(403).json({ error: 'Document access link is invalid or expired.' });
+        return;
+      }
+
+      const doc = await AstrologerDocumentModel.findOne({
+        id: payload.docId,
+        application_id: payload.applicationId,
+      }).lean();
+      if (!doc) {
+        res.status(404).json({ error: 'Document not found.' });
+        return;
+      }
+
+      const buffer = readPrivateDocumentFile(doc.storage_key);
+      if (!buffer) {
+        res.status(404).json({ error: 'Stored document file is unavailable on this runtime.' });
+        return;
+      }
+
+      const download = req.query.download === '1';
+      res.setHeader('Content-Type', doc.mime_type);
+      res.setHeader(
+        'Content-Disposition',
+        `${download ? 'attachment' : 'inline'}; filename="${doc.original_filename.replace(/"/g, '')}"`
+      );
+      res.send(buffer);
+    } catch {
+      res.status(500).json({ error: 'Unable to stream private document.' });
+    }
+  }
+);
+
+// PATCH /api/admin/astrology/applications/:id/documents/:docId
+adminAstrologyRouter.patch(
+  '/applications/:id/documents/:docId',
+  requireAdminAuth,
+  async (req: AuthenticatedAdminRequest, res: Response): Promise<void> => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const applicationId = asCleanString(req.params.id);
+      const docId = asCleanString(req.params.docId);
+      const status = asCleanString(req.body?.status)?.toUpperCase();
+      const rejectionReason = asCleanString(req.body?.rejectionReason) || null;
+      const remarks = asCleanString(req.body?.remarks) || null;
+
+      if (!applicationId || !docId || !status || !['VERIFIED', 'REJECTED'].includes(status)) {
+        res.status(400).json({ error: 'Valid document status (VERIFIED or REJECTED) is required.' });
+        return;
+      }
+      if (status === 'REJECTED' && (!rejectionReason || rejectionReason.length < 4)) {
+        res.status(400).json({ error: 'A rejection reason (minimum 4 characters) is required when rejecting a document.' });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const updated = await AstrologerDocumentModel.findOneAndUpdate(
+        { id: docId, application_id: applicationId },
+        {
+          $set: {
+            verification_status: status,
+            rejection_reason: status === 'REJECTED' ? rejectionReason : null,
+            reviewer_remarks: remarks,
+            verified_by_admin_id: req.admin!.id,
+            verified_by_admin_email: req.admin!.email,
+            verified_at: now,
+            updated_at: now,
+          },
+        },
+        { returnDocument: 'after', lean: true }
+      );
+
+      if (!updated) {
+        res.status(404).json({ error: 'Document not found for this application.' });
+        return;
+      }
+
+      // Move application to UNDER_REVIEW if still PENDING_REVIEW
+      await AstrologerApplicationModel.updateOne(
+        { id: applicationId, status: 'PENDING_REVIEW' },
+        { $set: { status: 'UNDER_REVIEW', updated_at: now } }
+      );
+
+      await recordAstrologerActivity({
+        eventType: status === 'VERIFIED' ? 'DOCUMENT_VERIFIED' : 'DOCUMENT_REJECTED',
+        applicationId,
+        actorRole: 'admin',
+        actorId: req.admin!.id,
+        actorEmail: req.admin!.email,
+        summary: `Marked ${updated.doc_type} document as ${status}.`,
+        metadata: { docId: updated.id, docType: updated.doc_type, hasRemarks: Boolean(remarks) },
+      });
+
+      await logAdminAction(
+        req.admin!.id,
+        req.admin!.email,
+        status === 'VERIFIED' ? 'VERIFY_ASTROLOGER_DOCUMENT' : 'REJECT_ASTROLOGER_DOCUMENT',
+        'astrologer_document',
+        docId,
+        { applicationId, docType: updated.doc_type, status }
+      );
+
+      res.json({ success: true, document: serializeDocumentMetadata(updated) });
+    } catch {
+      res.status(500).json({ error: 'Unable to update document verification status.' });
+    }
+  }
+);
+
+// POST /api/admin/astrology/applications/:id/approve
+adminAstrologyRouter.post(
+  '/applications/:id/approve',
+  requireAdminAuth,
+  async (req: AuthenticatedAdminRequest, res: Response): Promise<void> => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const applicationId = asCleanString(req.params.id);
+      if (!applicationId) {
+        res.status(400).json({ error: 'Application ID is required.' });
+        return;
+      }
+
+      const result = await approveAstrologerApplication({
+        applicationId,
+        adminId: req.admin!.id,
+        adminEmail: req.admin!.email,
+        reviewNotes: asCleanString(req.body?.reviewNotes) || null,
+      });
+
+      if (!result.ok) {
+        res.status(result.status).json({ error: result.error, code: result.code });
+        return;
+      }
+
+      await logAdminAction(
+        req.admin!.id,
+        req.admin!.email,
+        'APPROVE_ASTROLOGER_APPLICATION',
+        'astrologer_application',
+        applicationId,
+        {
+          alreadyApproved: result.alreadyApproved,
+          loginId: result.application.approvedLoginId,
+          emailStatus: result.emailDelivery.status,
+        }
+      );
+
+      res.json({
+        success: true,
+        alreadyApproved: result.alreadyApproved,
+        application: result.application,
+        emailDelivery: result.emailDelivery,
+      });
+    } catch (error) {
+      console.error('Approve astrologer application failed:', error);
+      res.status(500).json({ error: 'Failed to approve astrologer application.' });
+    }
+  }
+);
+
+// POST /api/admin/astrology/applications/:id/reject
+adminAstrologyRouter.post(
+  '/applications/:id/reject',
+  requireAdminAuth,
+  async (req: AuthenticatedAdminRequest, res: Response): Promise<void> => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const applicationId = asCleanString(req.params.id);
+      const rejectionReason = asCleanString(req.body?.rejectionReason) || '';
+      if (!applicationId) {
+        res.status(400).json({ error: 'Application ID is required.' });
+        return;
+      }
+
+      const result = await rejectAstrologerApplication({
+        applicationId,
+        adminId: req.admin!.id,
+        adminEmail: req.admin!.email,
+        rejectionReason,
+        reviewNotes: asCleanString(req.body?.reviewNotes) || null,
+      });
+
+      if (!result.ok) {
+        res.status(result.status).json({ error: result.error, code: result.code });
+        return;
+      }
+
+      await logAdminAction(
+        req.admin!.id,
+        req.admin!.email,
+        'REJECT_ASTROLOGER_APPLICATION',
+        'astrologer_application',
+        applicationId,
+        { emailSent: result.emailSent }
+      );
+
+      res.json({
+        success: true,
+        application: result.application,
+        emailSent: result.emailSent,
+      });
+    } catch (error) {
+      console.error('Reject astrologer application failed:', error);
+      res.status(500).json({ error: 'Failed to reject astrologer application.' });
+    }
+  }
+);
+
+// POST /api/admin/astrology/applications/:id/retry-email
+adminAstrologyRouter.post(
+  '/applications/:id/retry-email',
+  requireAdminAuth,
+  async (req: AuthenticatedAdminRequest, res: Response): Promise<void> => {
+    res.setHeader('Cache-Control', 'no-store');
+    const applicationId = asCleanString(req.params.id);
+    if (!applicationId) {
+      res.status(400).json({ error: 'Application ID is required.' });
+      return;
+    }
+
+    const limit = authRateLimiter.checkAndConsume(`astro_email_retry:${applicationId}`, 5, 10 * 60 * 1000);
+    if (!limit.allowed) {
+      res.status(429).json({
+        error: `Please wait ${limit.retryAfterSeconds} seconds before retrying credential email delivery.`,
+      });
+      return;
+    }
+
+    try {
+      const result = await retryApprovalCredentialEmail({
+        applicationId,
+        adminId: req.admin!.id,
+        adminEmail: req.admin!.email,
+      });
+      if (!result.ok) {
+        res.status(result.status).json({ error: result.error, code: result.code });
+        return;
+      }
+
+      res.json({
+        success: result.status === 'SENT',
+        status: result.status,
+        errorCategory: result.errorCategory ?? null,
+        message: result.message,
+      });
+    } catch {
+      res.status(500).json({ error: 'Unable to retry credential email delivery.' });
+    }
+  }
+);
+
+// PATCH /api/admin/astrology/practitioners/:astrologerId/status
+adminAstrologyRouter.patch(
+  '/practitioners/:astrologerId/status',
+  requireAdminAuth,
+  async (req: AuthenticatedAdminRequest, res: Response): Promise<void> => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const astrologerId = asCleanString(req.params.astrologerId);
+      const nextStatus = asCleanString(req.body?.accountStatus)?.toUpperCase();
+      if (!astrologerId || !nextStatus || !['ACTIVE', 'SUSPENDED', 'DISABLED'].includes(nextStatus)) {
+        res.status(400).json({ error: 'Valid accountStatus (ACTIVE, SUSPENDED, DISABLED) is required.' });
+        return;
+      }
+
+      const account = await AstrologerAccountModel.findOne({ astrologer_id: astrologerId }).lean();
+      if (!account) {
+        res.status(404).json({ error: 'Astrologer account not found.' });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const profileSet: Record<string, unknown> = {
+        status: nextStatus === 'ACTIVE' ? 'approved' : 'suspended',
+        visibility: nextStatus === 'ACTIVE' ? 'visible' : 'hidden',
+        updated_at: now,
+      };
+      if (nextStatus !== 'ACTIVE') {
+        profileSet.is_online = false;
+        profileSet.availability_status = 'offline';
+      }
+      await Promise.all([
+        AstrologerAccountModel.updateOne(
+          { id: account.id },
+          { $set: { account_status: nextStatus, updated_at: now } }
+        ),
+        AstrologerModel.updateOne(
+          { id: astrologerId },
+          { $set: profileSet }
+        ),
+      ]);
+
+      if (nextStatus !== 'ACTIVE') {
+        await revokeAllAstrologerSessionsForAccount(account.id);
+      }
+
+      await recordAstrologerActivity({
+        eventType: nextStatus === 'ACTIVE' ? 'ACCOUNT_REACTIVATED' : 'ACCOUNT_SUSPENDED',
+        applicationId: account.application_id,
+        astrologerId,
+        accountId: account.id,
+        loginId: account.login_id,
+        actorRole: 'admin',
+        actorId: req.admin!.id,
+        actorEmail: req.admin!.email,
+        summary: `Changed astrologer account ${account.login_id} status to ${nextStatus}.`,
+      });
+
+      await logAdminAction(
+        req.admin!.id,
+        req.admin!.email,
+        'UPDATE_ASTROLOGER_ACCOUNT_STATUS',
+        'astrologer_account',
+        account.id,
+        { loginId: account.login_id, astrologerId, accountStatus: nextStatus }
+      );
+
+      res.json({ success: true, accountStatus: nextStatus });
+    } catch {
+      res.status(500).json({ error: 'Unable to update astrologer account status.' });
+    }
+  }
+);
+
+// GET /api/admin/astrology/applications/:id/audit
+adminAstrologyRouter.get(
+  '/applications/:id/audit',
+  requireAdminAuth,
+  async (req: AuthenticatedAdminRequest, res: Response): Promise<void> => {
+    res.setHeader('Cache-Control', 'no-store');
+    try {
+      const applicationId = asCleanString(req.params.id);
+      if (!applicationId) {
+        res.status(400).json({ error: 'Application ID is required.' });
+        return;
+      }
+      const logs = await AstrologerActivityLogModel.find({ application_id: applicationId })
+        .sort({ created_at: -1 })
+        .limit(100)
+        .select('-_id')
+        .lean();
+      res.json({
+        auditLogs: logs.map((l) => ({
+          id: l.id,
+          eventType: l.event_type,
+          actorRole: l.actor_role,
+          actorEmail: l.actor_email ?? null,
+          summary: l.summary,
+          metadata: l.metadata ?? null,
+          createdAt: l.created_at,
+        })),
+      });
+    } catch {
+      res.status(500).json({ error: 'Unable to load application audit history.' });
+    }
+  }
+);
+

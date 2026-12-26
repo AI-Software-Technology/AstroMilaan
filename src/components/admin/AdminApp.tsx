@@ -2,14 +2,16 @@ import React, { useState, useEffect } from 'react';
 import { AdminLayout, AdminRoute } from './AdminLayout';
 import { AdminLoginView } from './AdminLoginView';
 import { AdminDashboardView } from './AdminDashboardView';
+import { AdminCustomersView } from './AdminCustomersView';
 import { AdminUsersView } from './AdminUsersView';
 import { AdminMatrimonialView } from './AdminMatrimonialView';
 import { AdminAstrologyView } from './AdminAstrologyView';
+import { AdminAstrologyCustomersView } from './AdminAstrologyCustomersView';
 import { AdminAstrologerPortalView } from './AdminAstrologerPortalView';
 import { AdminGiftsStoreView } from './AdminGiftsStoreView';
 import { AdminAstrologyStoreView } from './AdminAstrologyStoreView';
 import { AdminAuditLogView } from './AdminAuditLogView';
-import { apiService, getStoredAdminToken } from '../../services/apiService';
+import { apiService } from '../../services/apiService';
 import { RefreshCw } from 'lucide-react';
 
 export const AdminApp: React.FC = () => {
@@ -36,27 +38,20 @@ export const AdminApp: React.FC = () => {
     return () => window.removeEventListener('popstate', handlePopState);
   }, []);
 
-  // Check existing session on load
+  // Check existing session on load (works via HttpOnly admin_session cookie or stored token)
   useEffect(() => {
     const checkAuth = async () => {
-      const token = getStoredAdminToken();
-      if (!token) {
-        setIsCheckingAuth(false);
-        return;
-      }
-
       try {
         const data = await apiService.adminGetMe();
         setAdmin(data.admin);
-      } catch (err) {
-        console.warn('Admin session verification failed:', err);
+      } catch {
         setAdmin(null);
       } finally {
         setIsCheckingAuth(false);
       }
     };
 
-    checkAuth();
+    void checkAuth();
   }, []);
 
   const navigate = (route: AdminRoute) => {
@@ -69,7 +64,7 @@ export const AdminApp: React.FC = () => {
 
   const handleLoginSuccess = (adminUser: any) => {
     setAdmin(adminUser);
-    navigate('/admin/dashboard');
+    navigate('/admin/customers');
   };
 
   const handleLogout = async () => {
@@ -107,9 +102,11 @@ export const AdminApp: React.FC = () => {
       {(currentRoute === '/admin' || currentRoute === '/admin/dashboard') && (
         <AdminDashboardView navigate={navigate} />
       )}
+      {currentRoute === '/admin/customers' && <AdminCustomersView />}
       {currentRoute === '/admin/users' && <AdminUsersView />}
       {currentRoute === '/admin/matrimonial' && <AdminMatrimonialView />}
       {currentRoute === '/admin/astrology' && <AdminAstrologyView />}
+      {currentRoute === '/admin/astrology-customers' && <AdminAstrologyCustomersView />}
       {currentRoute === '/admin/astrologer-portal' && <AdminAstrologerPortalView />}
       {currentRoute === '/admin/gifts-store' && <AdminGiftsStoreView />}
       {currentRoute === '/admin/astrology-store' && <AdminAstrologyStoreView />}

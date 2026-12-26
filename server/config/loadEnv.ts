@@ -23,6 +23,10 @@ export function loadServerEnv(cwd: string = process.cwd()): {
   const mode: 'production' | 'development' =
     process.env.NODE_ENV === 'production' ? 'production' : 'development';
 
+  // Capture MongoDB URI strictly from runtime/platform Server Secrets before reading any local .env files.
+  const secretMongoUri = process.env.MONGODB_URI;
+  const hadSecretMongoUri = Object.prototype.hasOwnProperty.call(process.env, 'MONGODB_URI');
+
   const candidates = [
     `.env.${mode}.local`,
     '.env.local',
@@ -38,6 +42,13 @@ export function loadServerEnv(cwd: string = process.cwd()): {
       dotenv.config({ path: filePath, override: false });
       loadedFiles.push(filename);
     }
+  }
+
+  // Strictly prevent local .env files from acting as a fallback for MONGODB_URI.
+  if (hadSecretMongoUri) {
+    process.env.MONGODB_URI = secretMongoUri;
+  } else {
+    delete process.env.MONGODB_URI;
   }
 
   return { mode, loadedFiles };

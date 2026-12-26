@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import {
   AstrologerModel,
   AstrologerReviewModel,
+  AstrologyCustomerModel,
   ConsultationBillingPolicyModel,
   ConsultationInitiationLockModel,
   ConsultationModel,
@@ -193,6 +194,25 @@ export function getInMemoryInitiationLock(customerId: string): { requestId: stri
 
 export const mongoWalletEligibilityRepository: WalletEligibilityRepository = {
   async findCustomerById(customerId: string) {
+    if (customerId.startsWith('astro_cust_')) {
+      const astroDoc = await AstrologyCustomerModel.findOne({ customer_id: customerId }).select('-_id').lean();
+      if (!astroDoc) return null;
+      return {
+        id: astroDoc.customer_id,
+        full_name: astroDoc.full_name,
+        email: astroDoc.email,
+        phone: astroDoc.mobile_number,
+        mobile: astroDoc.mobile_number,
+        role: 'CUSTOMER',
+        account_status: astroDoc.account_status === 'active' ? 'active' : 'suspended',
+        is_reported: 0,
+        membership_tier: 'Standard',
+        calling_minutes: 0,
+        wallet_balance: Math.max(0, Number(astroDoc.wallet_balance) || 0),
+        created_at: astroDoc.created_at,
+        updated_at: astroDoc.updated_at,
+      };
+    }
     return CustomerUserModel.findOne({ id: customerId }).select('-_id').lean();
   },
   async findAstrologerById(astrologerId: string) {

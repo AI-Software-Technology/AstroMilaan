@@ -74,7 +74,7 @@ import {
   PartnerBirthInput,
   VedicCompatibilityInsightsReport,
 } from '../utils/vedicCompatibilityInsights';
-import { apiService } from '../services/apiService';
+import { apiService, SafeCustomerProfile } from '../services/apiService';
 
 const DEFAULT_HOROSCOPE_ROUTE: HoroscopeRouteState = {
   isActive: false,
@@ -227,6 +227,9 @@ const PUBLIC_TAB_TO_URL: Partial<Record<NavigationTab, string>> = {
   astro_store: '/astrology/store',
   gifts: '/gifts',
   games: '/astrology/games',
+  astrology_chats: '/astrology/chats',
+  my_consultations: '/astrology/my-consultations',
+  astro_account: '/astrology/account',
 };
 
 function parseDirectPublicTabFromUrl(pathname: string): NavigationTab | null {
@@ -236,7 +239,19 @@ function parseDirectPublicTabFromUrl(pathname: string): NavigationTab | null {
   }
   switch (normalized) {
     case '/astrology':
+    case '/astrology/login':
+    case '/astrology/signup':
+    case '/register':
+    case '/login':
+    case '/dashboard':
       return 'astro_home';
+    case '/astrology/account':
+    case '/astrology/dashboard':
+      return 'astro_account';
+    case '/astrology/my-consultations':
+      return 'my_consultations';
+    case '/astrology/chats':
+      return 'astrology_chats';
     case '/matrimonial':
       return 'matrimonial';
     case '/astrology/astrologers':
@@ -340,6 +355,9 @@ interface AppContextType {
 
   // Authentication & Role
   isAuthenticated: boolean;
+  hasServerCustomerSession: boolean;
+  isCustomerSessionHydrating: boolean;
+  hydrateAuthenticatedCustomer: (profile: SafeCustomerProfile) => void;
   login: (credentials: { email: string; password?: string; role?: UserRole }) => boolean;
   signup: (data: { fullName: string; email: string; phone: string; role?: UserRole; password?: string; city?: string }) => boolean;
   logout: () => void;
@@ -349,6 +367,9 @@ interface AppContextType {
   authModalRedirectTab?: NavigationTab;
   openAuthModal: (mode?: 'login' | 'signup', redirectTab?: NavigationTab) => void;
   closeAuthModal: () => void;
+  isProfileModalOpen: boolean;
+  openProfileModal: () => void;
+  closeProfileModal: () => void;
 
   // Matrimonial Profiles
   profiles: MatrimonialProfile[];
@@ -480,7 +501,7 @@ interface AppContextType {
   isAstroCheckoutOpen: boolean;
   setIsAstroCheckoutOpen: (open: boolean) => void;
   astroOrders: Order[];
-  placeAstroOrder: (shippingInfo: { recipientName: string; address: string; phone: string }) => Order;
+  placeAstroOrder: (shippingInfo: { recipientName: string; address: string; phone: string; deliveryAddressId?: string }) => Order;
 
   // Astrologer Workspace (Simulation)
   isAstrologerOnline: boolean;
@@ -908,10 +929,140 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       return true;
     }
   });
+  const [hasServerCustomerSession, setHasServerCustomerSession] = useState<boolean>(false);
+  const [isCustomerSessionHydrating, setIsCustomerSessionHydrating] = useState<boolean>(true);
 
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [authModalMode, setAuthModalMode] = useState<'login' | 'signup'>('login');
   const [authModalRedirectTab, setAuthModalRedirectTab] = useState<NavigationTab | undefined>(undefined);
+  const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
+
+  const openProfileModal = () => {
+    setIsProfileModalOpen(true);
+  };
+
+  const closeProfileModal = () => {
+    setIsProfileModalOpen(false);
+  };
+
+  // If a user directly opens /login, /register, or /dashboard, keep them on /astrology and open the popup cleanly
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const normalized = window.location.pathname.replace(/\/+$/, '').toLowerCase();
+    if (normalized === '/register') {
+      window.history.replaceState({}, '', '/astrology');
+      setAuthModalMode('signup');
+      setIsAuthModalOpen(true);
+    } else if (normalized === '/login') {
+      window.history.replaceState({}, '', '/astrology');
+      setAuthModalMode('login');
+      setIsAuthModalOpen(true);
+    } else if (normalized === '/dashboard') {
+      window.history.replaceState({}, '', '/astrology');
+      setIsProfileModalOpen(true);
+    }
+  }, []);
+
+  const hydrateAuthenticatedCustomer = (profile: SafeCustomerProfile) => {
+    setUser((prev) => ({
+      ...prev,
+      id: profile.id,
+      fullName: profile.fullName,
+      email: profile.email,
+      phone: profile.phone || profile.mobile,
+      mobile: profile.mobile,
+      mobileVerified: profile.mobileVerified,
+      emailVerified: profile.emailVerified,
+      profileCompleted: profile.profileCompleted,
+      profileCompletionPercent: profile.profileCompletionPercent,
+      accountStatus: profile.accountStatus,
+      registrationSource: profile.registrationSource,
+      walletBalance: profile.walletBalance,
+      profilePhotoUrl: profile.profilePhotoUrl ?? null,
+      avatarUrl: profile.profilePhotoUrl || prev.avatarUrl,
+      gender: profile.gender ?? null,
+      dateOfBirth: profile.dateOfBirth ?? null,
+      timeOfBirth: profile.timeOfBirth ?? null,
+      placeOfBirth: profile.placeOfBirth ?? null,
+      birthCountry: profile.birthCountry ?? null,
+      birthState: profile.birthState ?? null,
+      birthCity: profile.birthCity ?? null,
+      state: profile.state ?? null,
+      city: profile.city || prev.city,
+      currentLocation: profile.currentLocation ?? null,
+      maritalStatus: profile.maritalStatus ?? null,
+      occupation: profile.occupation ?? prev.occupation,
+      birthCoordinates: profile.birthCoordinates,
+      birthDetails:
+        profile.dateOfBirth || profile.placeOfBirth || profile.birthCoordinates?.moonSignRashi
+          ? {
+              dob: profile.dateOfBirth || '',
+              time: profile.timeOfBirth || '',
+              place: profile.placeOfBirth || profile.birthCity || '',
+              rashi: profile.birthCoordinates?.moonSignRashi || 'Pending',
+              nakshatra: profile.birthCoordinates?.nakshatra || 'Pending',
+            }
+          : undefined,
+      createdAt: profile.createdAt,
+      lastLoginAt: profile.lastLoginAt,
+      role: 'member',
+    }));
+    setIsAuthenticated(true);
+    setHasServerCustomerSession(true);
+    setIsCustomerSessionHydrating(false);
+    setLowWalletEligibility(null);
+    setLastConsultationError(null);
+    try {
+      localStorage.setItem('app_auth_state', 'true');
+    } catch {}
+
+    if (pendingAstroAction) {
+      const action = pendingAstroAction;
+      setPendingAstroAction(null);
+      if (action.astrologer) {
+        setBookSessionModal({
+          isOpen: true,
+          astrologer: action.astrologer,
+          defaultType: action.mode === 'chat' ? 'chat' : 'video',
+        });
+      } else {
+        openConsultationDirectory(action.mode);
+      }
+      return;
+    }
+
+    if (authModalRedirectTab) {
+      setCurrentTab(authModalRedirectTab);
+      setAuthModalRedirectTab(undefined);
+    }
+  };
+
+  // Hydrate server-verified HttpOnly cookie Customer session on page load / refresh
+  useEffect(() => {
+    let active = true;
+    async function hydrateSession() {
+      try {
+        const res = await apiService.getCustomerAccountMe();
+        if (!active) return;
+        if (res?.customer) {
+          hydrateAuthenticatedCustomer(res.customer);
+        } else {
+          setHasServerCustomerSession(false);
+        }
+      } catch {
+        if (!active) return;
+        setHasServerCustomerSession(false);
+      } finally {
+        if (active) {
+          setIsCustomerSessionHydrating(false);
+        }
+      }
+    }
+    hydrateSession();
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Profiles State (Matrimonial)
   const [profiles, setProfiles] = useState<MatrimonialProfile[]>(() =>
@@ -1011,6 +1162,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         setSelectedAstrologerState(found);
       } else {
         setSelectedAstrologerState(null);
+      }
+      const directTab = parseDirectPublicTabFromUrl(window.location.pathname);
+      if (directTab) {
+        setCurrentTabState(directTab);
       }
     };
     window.addEventListener('popstate', handleProfilePopstate);
@@ -1281,6 +1436,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
             } catch {}
             return synced;
           });
+          setHasServerCustomerSession(true);
           setLowWalletEligibility(null);
           setLastConsultationError(null);
         })
@@ -1387,21 +1543,48 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const logout = () => {
-    setIsAuthenticated(false);
+    const isCurrentlyInAstrology =
+      currentTab === 'astrology' ||
+      currentTab === 'astro_home' ||
+      currentTab === 'astrologers' ||
+      currentTab === 'astrology_chats' ||
+      currentTab === 'live_sessions' ||
+      currentTab === 'astro_store' ||
+      currentTab === 'my_consultations' ||
+      currentTab === 'astro_account' ||
+      currentTab === 'games';
+    const isProtectedAstroTab =
+      currentTab === 'astrology_chats' ||
+      currentTab === 'my_consultations' ||
+      currentTab === 'astro_account';
+
+    setIsProfileModalOpen(false);
     setLowWalletEligibility(null);
     setLastConsultationError(null);
-    void apiService.customerLogout().catch(() => undefined);
-    try {
-      localStorage.setItem('app_auth_state', 'false');
-    } catch {}
-    // Reset to opening experience
-    setCurrentTab('landing');
     closePartnerChat();
     endPartnerCall();
     endAstroTrial();
     setIsCartOpen(false);
     setIsAstroCartOpen(false);
-    showToast('You have been logged out safely. Your session has ended.', 'info');
+
+    // Immediately reflect logged-out UI state without waiting for network latency
+    setIsAuthenticated(false);
+    setHasServerCustomerSession(false);
+    try {
+      localStorage.setItem('app_auth_state', 'false');
+    } catch {}
+
+    void Promise.allSettled([
+      apiService.logoutCustomerAccount(),
+      apiService.customerLogout(),
+    ]).finally(() => {
+      if (!isCurrentlyInAstrology) {
+        setCurrentTab('landing');
+      } else if (isProtectedAstroTab) {
+        setCurrentTab('astro_home');
+      }
+      showToast('You have been logged out safely.', 'info');
+    });
   };
 
   const switchRole = (newRole: UserRole) => {
@@ -1915,6 +2098,33 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     setConsultations(prev => [newRecord, ...prev]);
 
+    // Persist authenticated customer consultation strictly under req.customer.id
+    if (hasServerCustomerSession) {
+      apiService
+        .createCustomerConsultation({
+          astrologerId: astro.id,
+          astrologerName: astro.name,
+          astrologerPhoto: astro.photoUrl,
+          astrologerTitle: astro.title,
+          type: booking.type,
+          scheduledDate: booking.date,
+          scheduledTimeSlot: booking.timeSlot,
+          durationMinutes: booking.durationMinutes,
+          fee: booking.fee,
+          birthDetails: booking.birthDetails,
+        })
+        .then((res) => {
+          if (res?.consultation?.id) {
+            setConsultations((curr) =>
+              curr.map((item) => (item.id === newRecord.id ? { ...item, id: res.consultation.id } : item))
+            );
+          }
+        })
+        .catch((err) => {
+          console.warn('Customer consultation backend sync note:', err);
+        });
+    }
+
     // Create notification for astrologer portal
     const newNotif: AstrologerNotification = {
       id: 'anotif_' + Date.now(),
@@ -2310,7 +2520,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const astroCartTotal = astroCart.reduce((acc, item) => acc + item.product.price * item.quantity, 0);
   const astroCartItemCount = astroCart.reduce((acc, item) => acc + item.quantity, 0);
 
-  const placeAstroOrder = (shippingInfo: { recipientName: string; address: string; phone: string }): Order => {
+  const placeAstroOrder = (shippingInfo: { recipientName: string; address: string; phone: string; deliveryAddressId?: string }): Order => {
     const shippingFee = astroCartTotal > 2500 ? 0 : 200;
     const tax = Math.round(astroCartTotal * 0.03); // 3% GST on gemstones/metals
     const newOrder: Order = {
@@ -2323,7 +2533,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       tax,
       totalAmount: astroCartTotal + shippingFee + tax,
       status: 'Processing',
-      trackingNumber: 'ASTRO-EXP-' + Math.floor(10000000 + Math.random() * 90000000),
+      trackingNumber: 'AM-TRK-' + Math.floor(10000000 + Math.random() * 90000000),
       recipientName: shippingInfo.recipientName,
       deliveryAddress: shippingInfo.address,
       estimatedDeliveryDate: 'In 4-5 Business Days (Includes Vedic Energization)'
@@ -2334,27 +2544,68 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setIsAstroCheckoutOpen(false);
     showToast(`Order #${newOrder.id} placed! Energization protocol initiated.`, 'success');
 
-    // Asynchronously sync with backend database orders table
-    apiService.createOrder({
-      storeType: 'astrology',
-      items: newOrder.items.map(i => ({
-        productId: i.product.id,
-        quantity: i.quantity,
-        price: i.product.price,
-        name: i.product.name,
-        selectedOption: i.selectedOption
-      })),
-      deliveryAddress: shippingInfo.address,
-      customerPhone: shippingInfo.phone,
-      customerName: shippingInfo.recipientName,
-      customerEmail: user.email
-    }).then((dbOrder: Order) => {
-      if (dbOrder && dbOrder.id) {
-        setAstroOrders(curr => curr.map(o => o.id === newOrder.id ? { ...o, id: dbOrder.id } : o));
-      }
-    }).catch((err: unknown) => {
-      console.warn('Backend astrology order persistence note:', err);
-    });
+    // Sync with authenticated customer order API when logged in, otherwise fallback to public store route
+    if (hasServerCustomerSession) {
+      apiService
+        .createCustomerOrder({
+          storeType: 'astrology',
+          deliveryAddressId: shippingInfo.deliveryAddressId,
+          recipientName: shippingInfo.recipientName,
+          recipientPhone: shippingInfo.phone,
+          deliveryAddress: shippingInfo.address,
+          items: newOrder.items.map((i) => ({
+            id: i.id,
+            productId: i.product.id,
+            quantity: i.quantity,
+            selectedOption: i.selectedOption,
+            product: {
+              id: i.product.id,
+              name: i.product.name,
+              category: i.product.category,
+              price: i.product.price,
+              photoUrl: i.product.photoUrl,
+            },
+          })),
+        })
+        .then((res) => {
+          if (res?.order?.id) {
+            setAstroOrders((curr) =>
+              curr.map((o) =>
+                o.id === newOrder.id
+                  ? { ...o, id: res.order.id, trackingNumber: res.order.trackingNumber }
+                  : o
+              )
+            );
+          }
+        })
+        .catch((err: unknown) => {
+          console.warn('Authenticated customer astrology order persistence note:', err);
+        });
+    } else {
+      apiService
+        .createOrder({
+          storeType: 'astrology',
+          items: newOrder.items.map((i) => ({
+            productId: i.product.id,
+            quantity: i.quantity,
+            price: i.product.price,
+            name: i.product.name,
+            selectedOption: i.selectedOption,
+          })),
+          deliveryAddress: shippingInfo.address,
+          customerPhone: shippingInfo.phone,
+          customerName: shippingInfo.recipientName,
+          customerEmail: user.email,
+        })
+        .then((dbOrder: Order) => {
+          if (dbOrder && dbOrder.id) {
+            setAstroOrders((curr) => curr.map((o) => (o.id === newOrder.id ? { ...o, id: dbOrder.id } : o)));
+          }
+        })
+        .catch((err: unknown) => {
+          console.warn('Backend astrology order persistence note:', err);
+        });
+    }
 
     return newOrder;
   };
@@ -2893,6 +3144,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         rechargeCallingPackage,
         addWalletFunds,
         isAuthenticated,
+        hasServerCustomerSession,
+        isCustomerSessionHydrating,
+        hydrateAuthenticatedCustomer,
         login,
         signup,
         logout,
@@ -2902,6 +3156,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         authModalRedirectTab,
         openAuthModal,
         closeAuthModal,
+        isProfileModalOpen,
+        openProfileModal,
+        closeProfileModal,
 
         // Matrimonial Profiles
         profiles,

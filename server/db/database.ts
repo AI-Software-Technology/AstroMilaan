@@ -10,12 +10,23 @@
 import mongoose from 'mongoose';
 import { Request, Response, NextFunction } from 'express';
 
+export type MongoErrorCategory =
+  | 'NONE'
+  | 'MISSING_SECRET'
+  | 'PLACEHOLDER_SECRET'
+  | 'DNS_FAILURE'
+  | 'TLS_IP_NOT_ALLOWLISTED'
+  | 'AUTH_FAILED'
+  | 'SERVER_SELECTION_TIMEOUT'
+  | 'CONNECTION_ERROR';
+
 export interface DatabaseStatus {
   connected: boolean;
   readyState: number;
   readyStateLabel: 'disconnected' | 'connected' | 'connecting' | 'disconnecting' | 'uninitialized';
   dbName: string;
   configured: boolean;
+  errorCategory: MongoErrorCategory;
   lastError: string | null;
   connectedAt: string | null;
 }
@@ -44,12 +55,61 @@ export function maskMongoUri(uri: string): string {
 /**
  * Formats MongoDB connection errors safely (masking credentials and clarifying Atlas IP allowlist TLS Alert 80).
  */
+function extractRawMongoMessage(err: unknown): string {
+  const base = err instanceof Error ? err.message : String(err);
+  const reason = (err as { reason?: { servers?: Map<string, { error?: unknown }> } } | null)?.reason;
+  if (reason?.servers && typeof reason.servers.values === 'function') {
+    const nested: string[] = [];
+    for (const desc of reason.servers.values()) {
+      if (desc?.error) {
+        nested.push(desc.error instanceof Error ? desc.error.message : String(desc.error));
+      }
+    }
+    if (nested.length > 0) return `${base} ${nested.join(' ')}`;
+  }
+  return base;
+}
+
+export function classifyMongoError(err: unknown): MongoErrorCategory {
+  const raw = extractRawMongoMessage(err);
+  if (
+    /SSL alert number 80|tlsv1 alert internal error|ERR_SSL_TLSV1_ALERT_INTERNAL_ERROR|not allowlisted|IP whitelist|ip.*allowlist/i.test(
+      raw
+    )
+  ) {
+    return 'TLS_IP_NOT_ALLOWLISTED';
+  }
+  if (/ENOTFOUND|ESERVFAIL|EAI_AGAIN|querySrv|queryTxt/i.test(raw)) {
+    return 'DNS_FAILURE';
+  }
+  if (/authentication failed|bad auth|AuthError|MongoAPIError.*auth/i.test(raw)) {
+    return 'AUTH_FAILED';
+  }
+  if (/server selection|timed out|ETIMEDOUT/i.test(raw)) {
+    return 'SERVER_SELECTION_TIMEOUT';
+  }
+  if (/MONGODB_URI is not configured/i.test(raw)) {
+    return 'MISSING_SECRET';
+  }
+  if (/placeholder/i.test(raw)) {
+    return 'PLACEHOLDER_SECRET';
+  }
+  return 'CONNECTION_ERROR';
+}
+
 export function formatSafeMongoError(err: unknown): string {
-  const raw = maskMongoUri(err instanceof Error ? err.message : String(err)).trim();
-  if (/SSL alert number 80|tlsv1 alert internal error|ERR_SSL_TLSV1_ALERT_INTERNAL_ERROR/i.test(raw)) {
+  const raw = maskMongoUri(extractRawMongoMessage(err)).trim();
+  const category = classifyMongoError(raw);
+  if (category === 'TLS_IP_NOT_ALLOWLISTED') {
     return 'MongoDB Atlas rejected the TLS handshake (SSL alert 80): this runtime IP is not allowlisted in MongoDB Atlas -> Security -> Network Access.';
   }
-  return raw;
+  if (category === 'AUTH_FAILED') {
+    return 'MongoDB Atlas authentication failed: verify database username and password in AI Studio Server Secrets.';
+  }
+  if (category === 'DNS_FAILURE') {
+    return 'MongoDB Atlas DNS lookup failed: verify the cluster hostname in MONGODB_URI.';
+  }
+  return maskMongoUri(err instanceof Error ? err.message : String(err)).trim();
 }
 
 /**
@@ -72,9 +132,15 @@ export function getConfiguredDbName(): string {
   return (process.env.MONGODB_DB_NAME || 'astromilaan').trim();
 }
 
+export function isMongoUriPlaceholder(uri: string | undefined): boolean {
+  const trimmed = (uri || '').trim();
+  if (!trimmed) return false;
+  return /USERNAME|PASSWORD|YOUR_PASSWORD|CLUSTER_HOST|CHANGE_ME|PLACEHOLDER/i.test(trimmed);
+}
+
 export function isMongoConfigured(): boolean {
   const uri = process.env.MONGODB_URI?.trim();
-  return Boolean(uri && !uri.includes('YOUR_PASSWORD') && !uri.includes('USERNAME:PASSWORD'));
+  return Boolean(uri && !isMongoUriPlaceholder(uri));
 }
 
 export function isDatabaseConnected(): boolean {
@@ -83,12 +149,24 @@ export function isDatabaseConnected(): boolean {
 
 export function getDatabaseStatus(): DatabaseStatus {
   const readyState = mongoose.connection.readyState;
+  const rawUri = process.env.MONGODB_URI?.trim();
+  let errorCategory: MongoErrorCategory = 'NONE';
+  if (readyState !== 1) {
+    if (!rawUri) {
+      errorCategory = 'MISSING_SECRET';
+    } else if (isMongoUriPlaceholder(rawUri)) {
+      errorCategory = 'PLACEHOLDER_SECRET';
+    } else if (lastConnectionError) {
+      errorCategory = classifyMongoError(lastConnectionError);
+    }
+  }
   return {
     connected: readyState === 1,
     readyState,
     readyStateLabel: READY_STATE_LABELS[readyState] || 'disconnected',
     dbName: mongoose.connection.db?.databaseName || getConfiguredDbName(),
     configured: isMongoConfigured(),
+    errorCategory,
     lastError: lastConnectionError,
     connectedAt: lastConnectedAt,
   };
@@ -257,19 +335,25 @@ export async function requireDatabaseReady(
       return;
     } catch (err) {
       const safeMsg = formatSafeMongoError(err);
+      const errorCategory = classifyMongoError(safeMsg);
       res.status(503).json({
         error: 'Database unavailable: Unable to connect to MongoDB Atlas.',
+        errorCategory,
         details: safeMsg,
       });
       return;
     }
   }
 
+  const rawUri = process.env.MONGODB_URI?.trim();
+  const errorCategory: MongoErrorCategory = !rawUri ? 'MISSING_SECRET' : 'PLACEHOLDER_SECRET';
   res.status(503).json({
-    error: 'Database unavailable: MongoDB Atlas (MONGODB_URI) is not configured on the server.',
+    error: 'Database unavailable: MongoDB Atlas (MONGODB_URI) is not configured in AI Studio Server Secrets.',
+    errorCategory,
     details:
-      lastConnectionError ||
-      'Configure MONGODB_URI and MONGODB_DB_NAME=astromilaan in server environment variables and ensure Atlas Network Access allows this runtime.',
+      errorCategory === 'PLACEHOLDER_SECRET'
+        ? 'MONGODB_URI in Server Secrets contains a placeholder value. Replace it with your real MongoDB Atlas connection string.'
+        : 'Add MONGODB_URI and MONGODB_DB_NAME=astromilaan in AI Studio Server Secrets (not .env.example), allowlist the runtime outbound IP in Atlas Network Access, and restart the server.',
   });
 }
 
